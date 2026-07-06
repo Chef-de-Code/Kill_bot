@@ -10,7 +10,7 @@
 # - /remindme: persistent user reminder command
 # - /updatebot: staff restart command for GitHub pull via launcher
 # - /rsassign: staff assign RSNs to Discord users for tracking
-# - /kbcommands: help command listing formats
+# - /kbcommands + /staffcommands: public/staff command listing formats
 # - /rank + /rankboard + /rankadmin: activity points and earnable rank progression
 
 import os
@@ -77,6 +77,11 @@ BOT_START_UNIX = now_unix_utc()
 INCIDENT_REPORTS_CHANNEL_NAME = "incident-reports"
 DAILY_PVM_CHANNEL_NAME = "daily-pvm"
 ROOKERY_CHANNEL_NAME = "the-rookery"
+DAILY_PVM_POST_HOUR_UK = 16
+DAILY_PVM_POST_MINUTE_UK = 0
+DAILY_GOTIME_HOUR_UK = 21
+DAILY_GOTIME_MINUTE_UK = 0
+TEAM_PENGUIN_REMINDER_HOURS_UK = [17, 18, 19, 20]
 GAME_TIME_OFFSET_HOURS = -1  # RuneScape/Game Time is UTC and stays one hour behind UK during BST.
 AUTO_PVM_TASK_STARTED = False
 
@@ -512,6 +517,22 @@ LOW_VALUE_DROP_ITEMS = {
     "steam battlestaff",
     "tracking gloves",
     "warrior ring",
+    "ancient effigy",
+}
+
+
+# Hero items should always broadcast if RuneMetrics exposes them. These are ultra-rare.
+HERO_ITEM_NAMES = {
+    "hazelmere's signet ring",
+    "hazelmeres signet ring",
+    "orlando smith's hat",
+    "orlando smiths hat",
+    "guildmaster tony's mattock",
+    "guildmaster tonys mattock",
+    "guildmaster tony's mattockk",
+    "guildmaster tonys mattockk",
+    "tavia's fishing rod",
+    "tavias fishing rod",
 }
 
 # Staff-managed low-value/drop suppression entries live outside Git so each host can tune them safely.
@@ -523,8 +544,9 @@ def normalise_drop_item_name(item: str) -> str:
     return " ".join(str(item).lower().replace("’", "'").replace("triselion", "triskelion").strip(" .").split())
 
 
-# Normalise the static table once so matching is consistent.
+# Normalise the static tables once so matching is consistent.
 LOW_VALUE_DROP_ITEMS = {normalise_drop_item_name(item) for item in LOW_VALUE_DROP_ITEMS}
+HERO_ITEM_NAMES = {normalise_drop_item_name(item) for item in HERO_ITEM_NAMES}
 
 
 def custom_low_value_load():
@@ -561,6 +583,7 @@ ALLOWED_RUNEMETRICS_PATTERNS = [
     r".*archaeology.*(collection|collector|artefact|artifact|qualification|qualified|dig ?site|excavation|restored|restoration|mystery|monolith|relic).*$",
     r".*(associate|professor|guildmaster|intern|assistant|associate professor).*qualification.*$",
     r".*(completed|finished|uncovered|discovered|restored|excavated).*dig ?site.*$",
+    r"^i have completed a special event.*(dig ?site|archaeology|moonlight|stormguard|infernal source|everlight|warforge|kharid-et|senntisten).*$",
     r"^i now have a total level of \d+",
     r"^\d{1,3}(?:,\d{3})*xp in .+",
     r"^i now have at least \d{1,3}(?:,\d{3})* experience points in the .+ skill",
@@ -606,7 +629,6 @@ ALLOWED_RUNEMETRICS_PATTERNS = [
     r"^after incredible effort, i unlocked the final enchantment of dahmaroc",
     r"^after opening a dragonkin lamp, i unlocked effy the effigy pet",
     r"^i defeated the queen black dragon \d+ time",
-    r"^i killed \d+ boss monsters in daemonheim",
     r"^i killed tztok-jad, and can now claim my fire cape",
 ]
 
@@ -750,8 +772,29 @@ def get_achievement_channels(client: discord.Client) -> List[discord.abc.Message
             channels.append(channel)
     return channels
 
-def runemetrics_activity_key(activity: Dict) -> str:
+def runemetrics_activity_detail(activity: Dict) -> str:
+    """Return any RuneMetrics subline/detail text if Jagex exposes it.
+
+    Some Archaeology broadcasts appear as "I have completed a special event" with
+    the useful digsite detail in a secondary field, so checks use text + detail.
+    """
+    detail_keys = ("details", "detail", "description", "headline", "title", "event", "subtext", "subline")
+    parts: List[str] = []
+    for key in detail_keys:
+        value = activity.get(key)
+        if isinstance(value, str) and value.strip():
+            parts.append(value.strip())
+    return " | ".join(dict.fromkeys(parts))
+
+
+def runemetrics_activity_full_text(activity: Dict) -> str:
     text = str(activity.get("text", "")).strip()
+    detail = runemetrics_activity_detail(activity)
+    return f"{text} | {detail}" if detail else text
+
+
+def runemetrics_activity_key(activity: Dict) -> str:
+    text = runemetrics_activity_full_text(activity).strip()
     date = str(activity.get("date", "")).strip()
     return f"{date}|{text}"
 
@@ -807,6 +850,10 @@ def contains_low_value_drop(text: str) -> bool:
     lowered = _normalise_activity_text(text)
     extracted = extract_drop_item(lowered)
 
+    # Hero items always win over noisy-drop suppression.
+    if extracted and normalise_drop_item_name(extracted) in HERO_ITEM_NAMES:
+        return False
+
     # Prefer exact item matching where possible.
     if extracted:
         return normalise_drop_item_name(extracted) in all_low_value_drop_items()
@@ -852,18 +899,28 @@ def should_post_runemetrics_activity(activity: Dict) -> bool:
     listed in LOW_VALUE_DROP_ITEMS. This means future valuable drops do not need
     to be manually added to an allow-list.
     """
-    raw_text = str(activity.get("text", "")).strip()
+    raw_text = runemetrics_activity_full_text(activity).strip()
     if not raw_text:
         return False
 
     lowered = _normalise_activity_text(raw_text)
 
-    # RuneMetrics can post lots of routine XP activity. Only allow defined XP milestones.
-    if "xp in" in lowered or "experience points in" in lowered:
-        if is_approved_xp_activity(lowered):
-            return True
-        log_event(f"RuneMetrics XP activity ignored because it is not a tracked milestone: {raw_text}")
+    # Explicitly suppress noisy activities that are not useful achievement posts.
+    if re.search(r"i killed \d+ boss monsters in daemonheim", lowered):
+        log_event(f"RuneMetrics activity ignored by filter: {raw_text}")
         return False
+    if "ancient effigy" in lowered and "effy the effigy pet" not in lowered:
+        log_event(f"RuneMetrics activity suppressed as low-value drop: {raw_text}")
+        return False
+
+    # Hero items are ultra-rare and should always broadcast if RuneMetrics exposes them.
+    if any(hero in normalise_drop_item_name(lowered) for hero in HERO_ITEM_NAMES):
+        return True
+
+    # RuneMetrics skill XP milestone broadcasts are worth posting. Profile snapshots also
+    # catch 99/110/120 and 50m/100m/150m/200m thresholds.
+    if "xp in" in lowered or "experience points in" in lowered:
+        return True
 
     # Generic drops are allowed unless the extracted item appears in LOW_VALUE_DROP_ITEMS.
     # Examples that will now post: "I found a devourer's guard", "I found a tumeken's light".
@@ -924,6 +981,19 @@ async def fetch_runemetrics_activities(rsn: str) -> Optional[List[Dict]]:
     return activities
 
 
+def normalise_runemetrics_skill_xp(value: Any) -> int:
+    """RuneMetrics skillvalues report XP in tenths; convert to real in-game XP.
+
+    Without this, 15m XP can look like 150m XP and trigger false 50m/100m
+    broadcasts. Existing old baselines self-correct after one clean check.
+    """
+    try:
+        raw = int(value or 0)
+    except Exception:
+        return 0
+    return raw // 10 if raw > 0 else 0
+
+
 def profile_snapshot(profile: Dict) -> Dict:
     """Make a compact snapshot of total XP, total level, and skill levels/xp."""
     snapshot = {
@@ -944,7 +1014,7 @@ def profile_snapshot(profile: Dict) -> Dict:
             skill_name = SKILL_ID_TO_NAME.get(skill_id, f"Skill {skill_id}")
             snapshot["skills"][skill_name] = {
                 "level": int(item.get("level", 0) or 0),
-                "xp": int(item.get("xp", 0) or 0),
+                "xp": normalise_runemetrics_skill_xp(item.get("xp", 0)),
             }
 
     return snapshot
@@ -967,10 +1037,12 @@ def achievement_emoji(text: str) -> str:
 
 def format_achievement_message(user_id: int, rsn: str, activity: Dict) -> str:
     text = str(activity.get("text", "an achievement")).strip()
+    detail = runemetrics_activity_detail(activity)
     date = str(activity.get("date", "")).strip()
-    emoji = achievement_emoji(text)
+    emoji = achievement_emoji(text + " " + detail)
+    detail_text = f" — {detail}" if detail and detail.lower() not in text.lower() else ""
     date_text = f" on {date}" if date else ""
-    return f"{emoji} **{rsn}** — {text}{date_text} (<@{user_id}>)"
+    return f"{emoji} **{rsn}** — {text}{detail_text}{date_text} (<@{user_id}>)"
 
 
 def _crossed_milestone(old_value: int, new_value: int, milestones: List[int]) -> List[int]:
@@ -1702,7 +1774,8 @@ def build_pvm_poll_embed(source, poll_message_id: Optional[int] = None) -> disco
             "Declare whether thou art free for PvM tonight.\n\n"
             "✅ **I am free tonight** — opens a private boss selection panel.\n"
             "❌ **I am not free tonight** — records that thou art unavailable.\n\n"
-            f"Daily post: **{format_uk_game_time(13, 0)}**. Go Time: **{format_uk_game_time(21, 0)}**."
+            f"Daily post: **{format_uk_game_time(DAILY_PVM_POST_HOUR_UK, DAILY_PVM_POST_MINUTE_UK)}**. "
+            f"Go Time: **{format_uk_game_time(DAILY_GOTIME_HOUR_UK, DAILY_GOTIME_MINUTE_UK)}**."
         ),
         color=discord.Color.blurple(),
     )
@@ -2262,12 +2335,37 @@ async def seconds_until_next_local(hour: int, minute: int = 0) -> float:
     return max(1.0, (target - now).total_seconds())
 
 
+async def remind_team_penguin_for_pvm(channel: discord.TextChannel, guild: discord.Guild):
+    poll_id = CHANNEL_LATEST_PVM_POLL.get(channel.id)
+    if not poll_id or poll_id not in PVM_AVAILABILITY:
+        return
+
+    responded = set(PVM_AVAILABILITY.get(poll_id, {}).get("free", [])) | set(PVM_AVAILABILITY.get(poll_id, {}).get("not_free", []))
+    pending = [uid for uid in TEAM_PENGUIN if uid not in responded]
+    if not pending:
+        log_event(f"PVM reminder skipped in {guild.name}: all Team Penguin users have responded.")
+        return
+
+    mentions = " ".join(f"<@{uid}>" for uid in pending)
+    embed = discord.Embed(
+        title="🐧 Team Penguin PVM Reminder",
+        description=(
+            f"{mentions}\n\n"
+            "The daily PvM board is live. Please click **Free** or **Not Free** so Kill Bot can stop glaring at the iceberg."
+        ),
+        color=discord.Color.blurple(),
+    )
+    embed.set_footer(text="Reminder only tags Team Penguin members who have not responded yet.")
+    await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions(users=True))
+    log_event(f"PVM reminder posted in #{channel.name} for {len(pending)} Team Penguin user(s).")
+
+
 async def daily_pvm_scheduler():
     await client.wait_until_ready()
     log_event("Daily PVM scheduler started.")
     while not client.is_closed():
-        # Daily PVM poll at 13:00 UK.
-        await asyncio.sleep(await seconds_until_next_local(13, 0))
+        # Daily PVM poll at 16:00 UK / 15:00 Game Time.
+        await asyncio.sleep(await seconds_until_next_local(DAILY_PVM_POST_HOUR_UK, DAILY_PVM_POST_MINUTE_UK))
         for guild in client.guilds:
             channel = find_text_channel(guild, DAILY_PVM_CHANNEL_NAME)
             if channel:
@@ -2275,8 +2373,16 @@ async def daily_pvm_scheduler():
             else:
                 log_event(f"Daily PVM scheduler: #{DAILY_PVM_CHANNEL_NAME} not found in {guild.name}")
 
-        # Go Time at 21:00 UK.
-        await asyncio.sleep(await seconds_until_next_local(21, 0))
+        # Hourly Team Penguin nudges until Go Time.
+        for reminder_hour in TEAM_PENGUIN_REMINDER_HOURS_UK:
+            await asyncio.sleep(await seconds_until_next_local(reminder_hour, 0))
+            for guild in client.guilds:
+                channel = find_text_channel(guild, DAILY_PVM_CHANNEL_NAME)
+                if channel:
+                    await remind_team_penguin_for_pvm(channel, guild)
+
+        # Go Time remains at 21:00 UK / 20:00 Game Time.
+        await asyncio.sleep(await seconds_until_next_local(DAILY_GOTIME_HOUR_UK, DAILY_GOTIME_MINUTE_UK))
         for guild in client.guilds:
             channel = find_text_channel(guild, DAILY_PVM_CHANNEL_NAME)
             if channel:
@@ -3980,68 +4086,90 @@ async def lookup(interaction: discord.Interaction, term: str):
 
 
 # -----------------------------
-# /kbcommands (updated)
+# /kbcommands and /staffcommands
 # -----------------------------
-@client.tree.command(name="kbcommands", description="Show Kill Bot commands and how to use them.")
+def _add_help_fields(embed: discord.Embed, fields: List[Tuple[str, str]]):
+    for name, value in fields:
+        embed.add_field(name=name, value=value, inline=False)
+
+
+PUBLIC_COMMAND_FIELDS: List[Tuple[str, str]] = [
+    ("🎲 /bosspick", "Pick from multiple bosses → roll → confirm → role board.\n**Type:** `/bosspick`"),
+    ("⚔️ /pvmtonight", "Post a PVM availability poll. Users click Free/Not Free and free users privately select bosses.\n**Type:** `/pvmtonight`"),
+    ("📯 /gotime", "Collate `/pvmtonight` responses, pick an eligible option, then post a role signup sheet.\n**Type:** `/gotime`"),
+    ("⏰ /remindme", "Set a reminder for a number of days.\n**Type:** `/remindme days:<number>`"),
+    ("📊 /poll", "Create a generic reaction poll.\n**Type:** `/poll question:<question> options:<option 1>, <option 2>`"),
+    ("🏓 /ping", "Check that Kill Bot is online and see latency.\n**Type:** `/ping`"),
+    ("⏱️ /uptime", "Show how long Kill Bot has been online.\n**Type:** `/uptime`"),
+    ("⚔️ /pk", "Show scoreboard or record a 1v1 PK.\n**Show:** `/pk`\n**Record:** `/pk winner:@Winner loser:@Loser`"),
+    ("🐧 /teampenguin", "Show Team Penguin.\n**Type:** `/teampenguin action:show`"),
+    ("📜 /blamekyle", "Generate an official KGP-certified report proving Kyle is responsible.\n**Type:** `/blamekyle`"),
+    ("📜 /blameuser", "Blame any selected user with official KGP authority.\n**Type:** `/blameuser user:@Someone reason:<optional>`"),
+    ("🏅 /rank", "Show activity points and earnable rank progress.\n**Type:** `/rank` or `/rank user:@Someone`"),
+    ("🏆 /rankboard", "Show the activity points leaderboard.\n**Type:** `/rankboard`"),
+    ("📜 /rsregister", "Register your RuneScape in-game name for tracking.\n**Type:** `/rsregister rsn:<your RSN>`"),
+    ("📋 /rsregistered", "Show the saved Discord ↔ RSN tracking list.\n**Type:** `/rsregistered`"),
+    ("🔎 /rschecknow", "Force-check your registered RuneScape profile now.\n**Type:** `/rschecknow`"),
+    ("🧹 /rsunregister", "Remove your registered RuneScape name.\n**Type:** `/rsunregister`"),
+    ("📈 /gains or /gainz", "Show tracked XP gains for a registered player.\n**Type:** `/gains period:day/week/month/year`"),
+    ("📖 /alog", "Show a player’s recent public Adventurer Log.\n**Type:** `/alog rsn:<optional>`"),
+    ("💰 /ge or /price", "Check an RS3 Grand Exchange price.\n**Type:** `/ge item:<item name>`"),
+    ("🎲 /wsid", "Suggest something to do based on public RuneMetrics data.\n**Type:** `/wsid`"),
+    ("🔎 /rslookup", "Look up a RuneScape player’s public RuneMetrics profile.\n**Type:** `/rslookup rsn:<player name>`"),
+    ("📚 /lookup", "Look up a RuneScape Wiki term and show a short summary.\n**Type:** `/lookup term:<search>`"),
+    ("🛠️ /staffcommands", "Show staff-only commands.\n**Type:** `/staffcommands`"),
+]
+
+STAFF_COMMAND_FIELDS: List[Tuple[str, str]] = [
+    ("✍️ /updaterole", "Assign/remove roles for others on the latest GoTime signup board.\n**Type:** `/updaterole user:@Someone role:\"Green 2\" action:add/remove`"),
+    ("🛠️ /admindashboard", "Open the interactive Kill Bot admin dashboard.\n**Type:** `/admindashboard`"),
+    ("🚫 /ignoredrop", "Add/remove/list drops that should not broadcast.\n**Type:** `/ignoredrop action:add item:\"shield left half\"`"),
+    ("🔄 /updatebot", "Restart Kill Bot so the PC2 launcher can pull the latest GitHub version.\n**Type:** `/updatebot`"),
+    ("🐧 /teampenguin", "Add/remove/clear Team Penguin members.\n**Type:** `/teampenguin action:add/remove/clear user:@Someone`"),
+    ("🛠️ /rankadmin", "Add, remove, set, or sync activity points.\n**Type:** `/rankadmin user:@Someone action:add/remove/set/sync amount:<number>`"),
+    ("🧾 /rsassign", "Assign a RuneScape name to another Discord member for tracking.\n**Type:** `/rsassign user:@Someone rsn:<their RSN>`"),
+    ("📯 /announce", "Make Kill Bot post a staff announcement.\n**Type:** `/announce message:<text>`"),
+]
+
+
+@client.tree.command(name="kbcommands", description="Show public Kill Bot commands and how to use them.")
 async def kbcommands(interaction: discord.Interaction):
-    """Show command help split across multiple embeds.
-
-    Discord allows a maximum of 25 fields per embed, so this command deliberately
-    paginates the command list. This prevents HTTP 400 errors as Kill Bot grows.
-    """
-    command_fields = [
-        ("🎲 /bosspick", "Pick from multiple bosses → roll → confirm → role board.\n**Type:** `/bosspick`"),
-        ("⚔️ /pvmtonight", "Post a PVM availability poll. Users click privately and select every boss they are willing to do.\n**Type:** `/pvmtonight`"),
-        ("📯 /gotime", "Collate `/pvmtonight` responses, ignore bosses where interested players exceed max group size, pick from the most selected eligible options, then post a role signup sheet.\n**Type:** `/gotime`"),
-        ("✍️ /updaterole (Staff)", "Assign/remove roles for others on the latest GoTime signup board in the channel.\n**Type:** `/updaterole user:@Someone role:\"Green 2\" action:add/remove`"),
-        ("⏰ /remindme", "Set a reminder for a number of days. Kill Bot will tag you and link back to the original reminder message.\n**Type:** `/remindme days:<number>`\n**Example:** `/remindme days:1`"),
-        ("📊 /poll", "Create a generic reaction poll for any question.\n**Type:** `/poll question:<question> options:<option 1>, <option 2>, <option 3>`"),
-        ("🛠️ /admindashboard", "Staff only: open the interactive Kill Bot admin dashboard.\n**Type:** `/admindashboard`"),
-        ("🚫 /ignoredrop", "Staff only: add/remove/list drops that should not broadcast.\n**Type:** `/ignoredrop action:add item:\"shield left half\"`"),
-        ("🏓 /ping", "Check that Kill Bot is online and see latency.\n**Type:** `/ping`"),
-        ("⏱️ /uptime", "Show how long Kill Bot has been online since the last restart.\n**Type:** `/uptime`"),
-        ("🔄 /updatebot", "Staff only: restart Kill Bot so the host launcher can pull the latest GitHub version.\n**Type:** `/updatebot`\n**Requires:** PC2 must be running via `run_killbot_auto_update.bat`."),
-        ("⚔️ /pk", "Show scoreboard or record a 1v1 PK.\n**Show:** `/pk`\n**Record:** `/pk winner:@Winner loser:@Loser`"),
-        ("🐧 /teampenguin", "Show Team Penguin, or staff can add/remove/clear.\n**Type:** `/teampenguin action:show/add/remove/clear`"),
-        ("📜 /blamekyle", "Generate an official KGP-certified report proving Kyle is responsible.\n**Type:** `/blamekyle` (optional `boss:`)"),
-        ("📜 /blameuser", "Blame any selected user with official KGP authority.\n**Type:** `/blameuser user:@Someone reason:<optional>`"),
-        ("🏅 /rank", "Show your activity points and earnable rank progress.\n**Type:** `/rank` or `/rank user:@Someone`"),
-        ("🏆 /rankboard", "Show the activity points leaderboard.\n**Type:** `/rankboard`"),
-        ("🛠️ /rankadmin (Staff)", "Add, remove, set, or sync activity points.\n**Type:** `/rankadmin user:@Someone action:add/remove/set/sync amount:<number>`"),
-        ("📜 /rsregister", "Register your RuneScape in-game name for RuneMetrics achievement tracking.\n**Type:** `/rsregister rsn:<your RSN>`"),
-        ("🧾 /rsassign (Staff)", "Ice Marshall/Emperor Penguin: assign a RuneScape name to another Discord member for tracking.\n**Type:** `/rsassign user:@Someone rsn:<their RSN>`"),
-        ("📋 /rsregistered", "Show the saved Discord ↔ RSN tracking list. Stored in `rsn_tracking.json`.\n**Type:** `/rsregistered`"),
-        ("🔎 /rschecknow", "Force-check your registered RuneScape profile now.\n**Type:** `/rschecknow`"),
-        ("🧹 /rsunregister", "Remove your registered RuneScape name.\n**Type:** `/rsunregister`"),
-        ("📯 /announce", "Make Kill Bot post a staff announcement. Restricted to Moderator, Ice Marshall, and Emperor Penguin roles.\n**Type:** `/announce message:<text>`"),
-        ("📈 /gains or /gainz", "Show tracked XP gains for a registered player.\n**Type:** `/gains period:day/week/month/year`"),
-        ("📖 /alog", "Show a player’s recent public Adventurer Log.\n**Type:** `/alog rsn:<optional>`"),
-        ("💰 /ge or /price", "Check an RS3 Grand Exchange price from the official itemdb.\n**Type:** `/ge item:<item name>`"),
-        ("🎲 /wsid", "Suggest something to do based on public RuneMetrics data, with Accept/Reroll buttons.\n**Type:** `/wsid`"),
-        ("🔎 /rslookup", "Look up a RuneScape player’s public RuneMetrics profile.\n**Type:** `/rslookup rsn:<player name>`"),
-        ("📚 /lookup", "Look up a RuneScape Wiki term and show a short summary.\n**Type:** `/lookup term:<search>`"),
-        ("📚 /kbcommands", "Show this command list.\n**Type:** `/kbcommands`"),
-    ]
-
-    fields_per_page = 15
-    pages = [command_fields[i:i + fields_per_page] for i in range(0, len(command_fields), fields_per_page)]
+    pages = [PUBLIC_COMMAND_FIELDS[i:i + 12] for i in range(0, len(PUBLIC_COMMAND_FIELDS), 12)]
     embeds: List[discord.Embed] = []
     thumb = bot_thumbnail_url(interaction)
 
     for page_number, page_fields in enumerate(pages, start=1):
         embed = discord.Embed(
             title=f"📚 Kill Bot Commands ({page_number}/{len(pages)})",
-            description="Here be the scroll of incantations. Use these commands as shown:",
+            description="Public command scroll for the penguin masses.",
             color=discord.Color.blurple(),
         )
-        for name, value in page_fields:
-            embed.add_field(name=name, value=value, inline=False)
+        _add_help_fields(embed, page_fields)
         if thumb:
             embed.set_thumbnail(url=thumb)
-        embed.set_footer(text="If a command doesn’t appear, check channel permission: Use Application Commands.")
+        embed.set_footer(text="Staff: use /staffcommands for admin tools.")
         embeds.append(embed)
 
     await interaction.response.send_message(embeds=embeds, ephemeral=True)
+
+
+@client.tree.command(name="staffcommands", description="Show staff-only Kill Bot commands.")
+async def staffcommands(interaction: discord.Interaction):
+    if not isinstance(interaction.user, discord.Member) or not is_staff(interaction.user):
+        await interaction.response.send_message("Nay. This scroll is for Ice Marshalls and Emperor Penguins.", ephemeral=True)
+        return
+
+    embed = discord.Embed(
+        title="🛠️ Kill Bot Staff Commands",
+        description="Restricted command scroll for those entrusted with the sacred flipper of authority.",
+        color=discord.Color.dark_gold(),
+    )
+    _add_help_fields(embed, STAFF_COMMAND_FIELDS)
+    thumb = bot_thumbnail_url(interaction)
+    if thumb:
+        embed.set_thumbnail(url=thumb)
+    embed.set_footer(text="Use these wisely. The KGP audits all suspicious button pressing.")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 # -----------------------------
