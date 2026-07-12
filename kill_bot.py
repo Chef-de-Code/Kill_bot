@@ -81,7 +81,7 @@ DAILY_PVM_POST_HOUR_UK = 16
 DAILY_PVM_POST_MINUTE_UK = 0
 DAILY_GOTIME_HOUR_UK = 21
 DAILY_GOTIME_MINUTE_UK = 0
-TEAM_PENGUIN_REMINDER_HOURS_UK = [17, 18, 19, 20]
+TEAM_PENGUIN_REMINDER_HOURS_UK = [20]
 GAME_TIME_OFFSET_HOURS = -1  # RuneScape/Game Time is UTC and stays one hour behind UK during BST.
 AUTO_PVM_TASK_STARTED = False
 
@@ -436,7 +436,7 @@ SKILL_ID_TO_NAME = {
     28: "Necromancy",
 }
 
-# Low-value drop/activity text filters. Add more items here if Kill Bot is posting noisy drops.
+# Low-value drop/activity text filters. Add more items here if Alkibot is posting noisy drops.
 LOW_VALUE_DROP_ITEMS = {
     "abyssal whip",
     "dragon med helm",
@@ -547,6 +547,14 @@ def normalise_drop_item_name(item: str) -> str:
 # Normalise the static tables once so matching is consistent.
 LOW_VALUE_DROP_ITEMS = {normalise_drop_item_name(item) for item in LOW_VALUE_DROP_ITEMS}
 HERO_ITEM_NAMES = {normalise_drop_item_name(item) for item in HERO_ITEM_NAMES}
+
+# These common drops must never be treated as high-value broadcasts, including
+# numbered/suffixed variants such as "crystal triskelion fragment 1".
+FORCED_IGNORED_DROP_PREFIXES = {
+    normalise_drop_item_name("dragon helm"),
+    normalise_drop_item_name("abyssal whip"),
+    normalise_drop_item_name("crystal triskelion fragment"),
+}
 
 
 def custom_low_value_load():
@@ -850,13 +858,22 @@ def contains_low_value_drop(text: str) -> bool:
     lowered = _normalise_activity_text(text)
     extracted = extract_drop_item(lowered)
 
+    normalised_extracted = normalise_drop_item_name(extracted) if extracted else ""
+
     # Hero items always win over noisy-drop suppression.
-    if extracted and normalise_drop_item_name(extracted) in HERO_ITEM_NAMES:
+    if normalised_extracted in HERO_ITEM_NAMES:
         return False
 
+    # Explicitly suppress these common drops and any numbered/suffixed variants.
+    if normalised_extracted and any(
+        normalised_extracted == prefix or normalised_extracted.startswith(prefix + " ")
+        for prefix in FORCED_IGNORED_DROP_PREFIXES
+    ):
+        return True
+
     # Prefer exact item matching where possible.
-    if extracted:
-        return normalise_drop_item_name(extracted) in all_low_value_drop_items()
+    if normalised_extracted:
+        return normalised_extracted in all_low_value_drop_items()
 
     # Fallback: substring matching for awkward RuneMetrics phrasing.
     haystack = normalise_drop_item_name(lowered)
@@ -943,7 +960,7 @@ async def get_http_session() -> aiohttp.ClientSession:
     global HTTP_SESSION
     if HTTP_SESSION is None or HTTP_SESSION.closed:
         timeout = aiohttp.ClientTimeout(total=15)
-        HTTP_SESSION = aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": "KillBot Discord Bot"})
+        HTTP_SESSION = aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": "Alkibot Discord Bot"})
     return HTTP_SESSION
 
 
@@ -1035,9 +1052,31 @@ def achievement_emoji(text: str) -> str:
     return "🎉"
 
 
+def format_xp_numbers_in_text(value: str) -> str:
+    """Add thousands separators to XP values in RuneMetrics text.
+
+    Examples:
+    - 52000000XP -> 52,000,000XP
+    - 52000000 experience points -> 52,000,000 experience points
+    Existing comma-formatted values are preserved.
+    """
+    if not value:
+        return value
+
+    pattern = re.compile(r"(?<![\d,])(\d[\d,]{3,})(?=\s*(?:xp\b|experience points\b))", re.IGNORECASE)
+
+    def repl(match: re.Match) -> str:
+        try:
+            return f"{int(match.group(1).replace(',', '')):,}"
+        except ValueError:
+            return match.group(1)
+
+    return pattern.sub(repl, value)
+
+
 def format_achievement_message(user_id: int, rsn: str, activity: Dict) -> str:
-    text = str(activity.get("text", "an achievement")).strip()
-    detail = runemetrics_activity_detail(activity)
+    text = format_xp_numbers_in_text(str(activity.get("text", "an achievement")).strip())
+    detail = format_xp_numbers_in_text(runemetrics_activity_detail(activity))
     date = str(activity.get("date", "")).strip()
     emoji = achievement_emoji(text + " " + detail)
     detail_text = f" — {detail}" if detail and detail.lower() not in text.lower() else ""
@@ -1118,7 +1157,7 @@ async def send_rune_metrics_messages(client: discord.Client, messages: List[str]
 
 
 async def run_startup_achievement_catchup(client: discord.Client):
-    """Run once when Kill Bot starts so offline RuneMetrics progress is posted after downtime."""
+    """Run once when Alkibot starts so offline RuneMetrics progress is posted after downtime."""
     await client.wait_until_ready()
 
     ensure_permanent_achievement_channels(client)
@@ -1327,7 +1366,7 @@ async def post_rank_promotion(member: discord.Member, rank_name: str):
     embed = discord.Embed(
         title="🐧 Promotion Earned!",
         description=(
-            f"{member.mention} has been promoted by Kill Bot!\n\n"
+            f"{member.mention} has been promoted by Alkibot!\n\n"
             f"**New Discord rank:** {rank_name}\n"
             "Keep waddling, keep posting, keep blaming Kyle."
         ),
@@ -1368,11 +1407,11 @@ async def apply_earnable_rank(member: discord.Member) -> Optional[str]:
     changed = False
     try:
         if roles_to_remove:
-            await member.remove_roles(*roles_to_remove, reason="Kill Bot earnable rank update")
+            await member.remove_roles(*roles_to_remove, reason="Alkibot earnable rank update")
             changed = True
 
         if earned_role not in member.roles:
-            await member.add_roles(earned_role, reason="Kill Bot earnable rank update")
+            await member.add_roles(earned_role, reason="Alkibot earnable rank update")
             changed = True
     except (discord.Forbidden, discord.HTTPException):
         return None
@@ -1561,7 +1600,7 @@ def bot_thumbnail_url(interaction: discord.Interaction) -> Optional[str]:
 
 
 def is_staff(member: discord.Member) -> bool:
-    """Return True for Kill Bot staff roles. Keep all staff-role logic in one place."""
+    """Return True for Alkibot staff roles. Keep all staff-role logic in one place."""
     staff_roles = {
         "Moderator",
         "Moderators",
@@ -1577,7 +1616,7 @@ def can_announce(member: discord.Member) -> bool:
 
 
 def can_manage_killbot(member: discord.Member) -> bool:
-    """Return True for Kill Bot admin actions: Josh, Ice Marshall, or Emperor Penguin."""
+    """Return True for Alkibot admin actions: Josh, Ice Marshall, or Emperor Penguin."""
     manager_roles = {"Ice Marshall", "Emperor Penguin"}
     return member.id == OWNER_ID or any(role.name in manager_roles for role in member.roles)
 
@@ -1641,7 +1680,7 @@ def build_welcome_embed(interaction: discord.Interaction, state: BossPickState) 
         "Pray, choose all bosses thou wouldst consider (and for which thy party is meet) from the sigils below.\n\n"
         "When thou art ready, smite the **Start** button — and I shall cast the bones of fate."
     )
-    embed = discord.Embed(title="Kill bot’s Grim Grimoire of Group Bosses", description=desc, color=discord.Color.blurple())
+    embed = discord.Embed(title="Alkibot’s Grim Grimoire of Group Bosses", description=desc, color=discord.Color.blurple())
     chosen = state.selected_bosses or ["*none yet*"]
     embed.add_field(name="Chosen Bosses", value="\n".join(f"• {b}" for b in chosen), inline=False)
 
@@ -2281,7 +2320,7 @@ class RoleSignupView(discord.ui.View):
 # -----------------------------
 # Bot client
 # -----------------------------
-class KillBotClient(discord.Client):
+class AlkibotClient(discord.Client):
     def __init__(self):
         intents = discord.Intents.default()
         intents.members = True
@@ -2324,7 +2363,7 @@ class KillBotClient(discord.Client):
         await super().close()
 
 
-client = KillBotClient()
+client = AlkibotClient()
 
 
 async def seconds_until_next_local(hour: int, minute: int = 0) -> float:
@@ -2351,7 +2390,7 @@ async def remind_team_penguin_for_pvm(channel: discord.TextChannel, guild: disco
         title="🐧 Team Penguin PVM Reminder",
         description=(
             f"{mentions}\n\n"
-            "The daily PvM board is live. Please click **Free** or **Not Free** so Kill Bot can stop glaring at the iceberg."
+            "The daily PvM board is live. Please click **Free** or **Not Free** so Alkibot can stop glaring at the iceberg."
         ),
         color=discord.Color.blurple(),
     )
@@ -2373,7 +2412,7 @@ async def daily_pvm_scheduler():
             else:
                 log_event(f"Daily PVM scheduler: #{DAILY_PVM_CHANNEL_NAME} not found in {guild.name}")
 
-        # Hourly Team Penguin nudges until Go Time.
+        # One Team Penguin reminder, one hour before Go Time.
         for reminder_hour in TEAM_PENGUIN_REMINDER_HOURS_UK:
             await asyncio.sleep(await seconds_until_next_local(reminder_hour, 0))
             for guild in client.guilds:
@@ -2688,7 +2727,7 @@ async def gotime(interaction: discord.Interaction):
     await interaction.followup.send("Go Time processed.", ephemeral=True)
 
 
-@client.tree.command(name="remindme", description="Ask Kill Bot to remind you in a number of days.")
+@client.tree.command(name="remindme", description="Ask Alkibot to remind you in a number of days.")
 @app_commands.describe(days="Number of days from now to remind you")
 async def remindme(interaction: discord.Interaction, days: int):
     if days < 1 or days > 365:
@@ -3030,7 +3069,7 @@ async def poll(interaction: discord.Interaction, question: str, options: str):
         return
 
     embed = discord.Embed(
-        title="📊 KillBot Poll",
+        title="📊 Alkibot Poll",
         description=f"**{question}**",
         color=discord.Color.blurple(),
     )
@@ -3056,8 +3095,8 @@ async def poll(interaction: discord.Interaction, question: str, options: str):
 
 
 
-@client.tree.command(name="announce", description="Make Kill Bot post an announcement. Restricted to staff roles.")
-@app_commands.describe(message="The announcement message for Kill Bot to post")
+@client.tree.command(name="announce", description="Make Alkibot post an announcement. Restricted to staff roles.")
+@app_commands.describe(message="The announcement message for Alkibot to post")
 async def announce(interaction: discord.Interaction, message: str):
     if not isinstance(interaction.user, discord.Member):
         await interaction.response.send_message("This command can only be used in a server.", ephemeral=True)
@@ -3071,7 +3110,7 @@ async def announce(interaction: discord.Interaction, message: str):
         return
 
     embed = discord.Embed(
-        title="📯 Kill Bot Announcement",
+        title="📯 Alkibot Announcement",
         description=message,
         color=discord.Color.gold(),
     )
@@ -3178,7 +3217,7 @@ async def rsassign(interaction: discord.Interaction, user: discord.Member, rsn: 
 async def rsregistered(interaction: discord.Interaction):
     embed = discord.Embed(
         title="📜 Registered RuneScape Names",
-        description="Kill Bot stores this list in `rsn_tracking.json`, so it survives restarts and device moves as long as that file is copied with the bot.",
+        description="Alkibot stores this list in `rsn_tracking.json`, so it survives restarts and device moves as long as that file is copied with the bot.",
         color=discord.Color.blurple(),
     )
     if not RSN_REGISTRATIONS:
@@ -3255,7 +3294,7 @@ async def rschecknow(interaction: discord.Interaction):
 def build_admin_dashboard_embed(interaction: discord.Interaction) -> discord.Embed:
     uptime_seconds = now_unix_utc() - BOT_START_UNIX
     embed = discord.Embed(
-        title="🛠️ Kill Bot Administrator Dashboard",
+        title="🛠️ Alkibot Administrator Dashboard",
         description=(
             "Operational controls for Ice Marshalls and Emperor Penguins.\n\n"
             "Use the buttons below to restart/update, check health, and manage the local drop suppression list."
@@ -3353,7 +3392,7 @@ class AdminDashboardView(discord.ui.View):
             return
         uptime_seconds = now_unix_utc() - BOT_START_UNIX
         await interaction.response.send_message(
-            f"⏱️ Kill Bot has been online for **{format_uptime(uptime_seconds)}**.",
+            f"⏱️ Alkibot has been online for **{format_uptime(uptime_seconds)}**.",
             ephemeral=True,
         )
 
@@ -3398,7 +3437,7 @@ class AdminDashboardView(discord.ui.View):
         asyncio.create_task(_restart_bot_after_response())
 
 
-@client.tree.command(name="admindashboard", description="Staff only: open the Kill Bot administrator dashboard.")
+@client.tree.command(name="admindashboard", description="Staff only: open the Alkibot administrator dashboard.")
 async def admindashboard(interaction: discord.Interaction):
     if not isinstance(interaction.user, discord.Member) or not can_manage_killbot(interaction.user):
         await interaction.response.send_message("Nay. Only Ice Marshalls and Emperor Penguins may open the admin dashboard.", ephemeral=True)
@@ -3466,14 +3505,14 @@ async def ignoredrop(interaction: discord.Interaction, action: app_commands.Choi
             await interaction.response.send_message(f"**{clean}** is not currently custom-ignored.", ephemeral=True)
 
 
-@client.tree.command(name="ping", description="Check whether Kill Bot is online and responding.")
+@client.tree.command(name="ping", description="Check whether Alkibot is online and responding.")
 async def ping(interaction: discord.Interaction):
     started = now_unix_utc()
-    await interaction.response.send_message("🏓 Pinging Kill Bot...", ephemeral=True)
+    await interaction.response.send_message("🏓 Pinging Alkibot...", ephemeral=True)
     msg = await interaction.original_response()
     elapsed_ms = max(0, (now_unix_utc() - started) * 1000)
     websocket_ms = round(client.latency * 1000)
-    await msg.edit(content=f"🏓 Pong! Kill Bot is online. WebSocket latency: **{websocket_ms}ms**. Response time: **~{elapsed_ms}ms**.")
+    await msg.edit(content=f"🏓 Pong! Alkibot is online. WebSocket latency: **{websocket_ms}ms**. Response time: **~{elapsed_ms}ms**.")
     log_event(f"/ping used by {interaction.user}: websocket={websocket_ms}ms response~{elapsed_ms}ms")
 
 
@@ -3492,13 +3531,13 @@ def format_uptime(seconds: int) -> str:
     return " ".join(parts)
 
 
-@client.tree.command(name="uptime", description="Show how long Kill Bot has been online.")
+@client.tree.command(name="uptime", description="Show how long Alkibot has been online.")
 async def uptime(interaction: discord.Interaction):
     uptime_seconds = now_unix_utc() - BOT_START_UNIX
     embed = discord.Embed(
-        title="⏱️ Kill Bot Uptime",
+        title="⏱️ Alkibot Uptime",
         description=(
-            f"Kill Bot has been online for **{format_uptime(uptime_seconds)}**.\n"
+            f"Alkibot has been online for **{format_uptime(uptime_seconds)}**.\n"
             f"Started: <t:{BOT_START_UNIX}:F> (<t:{BOT_START_UNIX}:R>)"
         ),
         color=discord.Color.green(),
@@ -3515,27 +3554,27 @@ async def _restart_bot_after_response(delay_seconds: int = 3):
     """Close the Discord client and exit Python.
 
     If PC2 is running via run_killbot_auto_update.bat, the batch file will then
-    perform git pull and start Kill Bot again.
+    perform git pull and start Alkibot again.
     """
     await asyncio.sleep(delay_seconds)
-    log_event("/updatebot restarting Kill Bot process now. The launcher should git pull and restart it.")
+    log_event("/updatebot restarting Alkibot process now. The launcher should git pull and restart it.")
     try:
         await client.close()
     finally:
         os._exit(0)
 
 
-@client.tree.command(name="updatebot", description="Staff only: restart Kill Bot so the host launcher can pull GitHub updates.")
+@client.tree.command(name="updatebot", description="Staff only: restart Alkibot so the host launcher can pull GitHub updates.")
 async def updatebot(interaction: discord.Interaction):
     if not isinstance(interaction.user, discord.Member) or not can_manage_killbot(interaction.user):
-        await interaction.response.send_message("Nay. Only an Ice Marshall or Emperor Penguin may update Kill Bot.", ephemeral=True)
+        await interaction.response.send_message("Nay. Only an Ice Marshall or Emperor Penguin may update Alkibot.", ephemeral=True)
         return
 
     embed = discord.Embed(
-        title="🔄 Kill Bot Update Requested",
+        title="🔄 Alkibot Update Requested",
         description=(
             f"Update requested by {interaction.user.mention}.\n\n"
-            "Kill Bot will restart in a few seconds. If the host is running via "
+            "Alkibot will restart in a few seconds. If the host is running via "
             "`run_killbot_auto_update.bat`, it will check GitHub, pull any updates, and come back online."
         ),
         color=discord.Color.gold(),
@@ -3601,7 +3640,7 @@ def build_gains_embed(member: discord.Member | discord.User, rsn: str, period: s
     else:
         embed.add_field(name="Top Skill Gains", value="No XP gains recorded for this period yet.", inline=False)
 
-    embed.set_footer(text="Gains are tracked from Kill Bot snapshots. Accuracy improves the longer the bot has been online.")
+    embed.set_footer(text="Gains are tracked from Alkibot snapshots. Accuracy improves the longer the bot has been online.")
     return embed
 
 
@@ -3786,7 +3825,7 @@ async def gains(interaction: discord.Interaction, period: app_commands.Choice[st
     record_rsn_history_snapshot(target.id, current)
     baseline = get_history_baseline(target.id, seconds)
     if not baseline:
-        await interaction.followup.send("No gains history exists yet. Kill Bot will start building it from now.", ephemeral=True)
+        await interaction.followup.send("No gains history exists yet. Alkibot will start building it from now.", ephemeral=True)
         return
     embed = build_gains_embed(target, rsn, period.value, baseline.get("snapshot", {}), current, int(baseline.get("ts", now_unix_utc())))
     await interaction.followup.send(embed=embed)
@@ -4037,7 +4076,7 @@ async def fetch_rs_wiki_summary(term: str) -> Optional[Dict[str, str]]:
     }
     url = "https://runescape.wiki/api.php?" + urllib.parse.urlencode(params)
     try:
-        async with session.get(url, headers={"User-Agent": "KillBot Discord Bot (Discord community lookup)"}) as response:
+        async with session.get(url, headers={"User-Agent": "Alkibot Discord Bot (Discord community lookup)"}) as response:
             if response.status != 200:
                 return None
             data = await response.json(content_type=None)
@@ -4099,8 +4138,8 @@ PUBLIC_COMMAND_FIELDS: List[Tuple[str, str]] = [
     ("📯 /gotime", "Collate `/pvmtonight` responses, pick an eligible option, then post a role signup sheet.\n**Type:** `/gotime`"),
     ("⏰ /remindme", "Set a reminder for a number of days.\n**Type:** `/remindme days:<number>`"),
     ("📊 /poll", "Create a generic reaction poll.\n**Type:** `/poll question:<question> options:<option 1>, <option 2>`"),
-    ("🏓 /ping", "Check that Kill Bot is online and see latency.\n**Type:** `/ping`"),
-    ("⏱️ /uptime", "Show how long Kill Bot has been online.\n**Type:** `/uptime`"),
+    ("🏓 /ping", "Check that Alkibot is online and see latency.\n**Type:** `/ping`"),
+    ("⏱️ /uptime", "Show how long Alkibot has been online.\n**Type:** `/uptime`"),
     ("⚔️ /pk", "Show scoreboard or record a 1v1 PK.\n**Show:** `/pk`\n**Record:** `/pk winner:@Winner loser:@Loser`"),
     ("🐧 /teampenguin", "Show Team Penguin.\n**Type:** `/teampenguin action:show`"),
     ("📜 /blamekyle", "Generate an official KGP-certified report proving Kyle is responsible.\n**Type:** `/blamekyle`"),
@@ -4122,17 +4161,17 @@ PUBLIC_COMMAND_FIELDS: List[Tuple[str, str]] = [
 
 STAFF_COMMAND_FIELDS: List[Tuple[str, str]] = [
     ("✍️ /updaterole", "Assign/remove roles for others on the latest GoTime signup board.\n**Type:** `/updaterole user:@Someone role:\"Green 2\" action:add/remove`"),
-    ("🛠️ /admindashboard", "Open the interactive Kill Bot admin dashboard.\n**Type:** `/admindashboard`"),
+    ("🛠️ /admindashboard", "Open the interactive Alkibot admin dashboard.\n**Type:** `/admindashboard`"),
     ("🚫 /ignoredrop", "Add/remove/list drops that should not broadcast.\n**Type:** `/ignoredrop action:add item:\"shield left half\"`"),
-    ("🔄 /updatebot", "Restart Kill Bot so the PC2 launcher can pull the latest GitHub version.\n**Type:** `/updatebot`"),
+    ("🔄 /updatebot", "Restart Alkibot so the PC2 launcher can pull the latest GitHub version.\n**Type:** `/updatebot`"),
     ("🐧 /teampenguin", "Add/remove/clear Team Penguin members.\n**Type:** `/teampenguin action:add/remove/clear user:@Someone`"),
     ("🛠️ /rankadmin", "Add, remove, set, or sync activity points.\n**Type:** `/rankadmin user:@Someone action:add/remove/set/sync amount:<number>`"),
     ("🧾 /rsassign", "Assign a RuneScape name to another Discord member for tracking.\n**Type:** `/rsassign user:@Someone rsn:<their RSN>`"),
-    ("📯 /announce", "Make Kill Bot post a staff announcement.\n**Type:** `/announce message:<text>`"),
+    ("📯 /announce", "Make Alkibot post a staff announcement.\n**Type:** `/announce message:<text>`"),
 ]
 
 
-@client.tree.command(name="kbcommands", description="Show public Kill Bot commands and how to use them.")
+@client.tree.command(name="kbcommands", description="Show public Alkibot commands and how to use them.")
 async def kbcommands(interaction: discord.Interaction):
     pages = [PUBLIC_COMMAND_FIELDS[i:i + 12] for i in range(0, len(PUBLIC_COMMAND_FIELDS), 12)]
     embeds: List[discord.Embed] = []
@@ -4140,7 +4179,7 @@ async def kbcommands(interaction: discord.Interaction):
 
     for page_number, page_fields in enumerate(pages, start=1):
         embed = discord.Embed(
-            title=f"📚 Kill Bot Commands ({page_number}/{len(pages)})",
+            title=f"📚 Alkibot Commands ({page_number}/{len(pages)})",
             description="Public command scroll for the penguin masses.",
             color=discord.Color.blurple(),
         )
@@ -4153,14 +4192,14 @@ async def kbcommands(interaction: discord.Interaction):
     await interaction.response.send_message(embeds=embeds, ephemeral=True)
 
 
-@client.tree.command(name="staffcommands", description="Show staff-only Kill Bot commands.")
+@client.tree.command(name="staffcommands", description="Show staff-only Alkibot commands.")
 async def staffcommands(interaction: discord.Interaction):
     if not isinstance(interaction.user, discord.Member) or not is_staff(interaction.user):
         await interaction.response.send_message("Nay. This scroll is for Ice Marshalls and Emperor Penguins.", ephemeral=True)
         return
 
     embed = discord.Embed(
-        title="🛠️ Kill Bot Staff Commands",
+        title="🛠️ Alkibot Staff Commands",
         description="Restricted command scroll for those entrusted with the sacred flipper of authority.",
         color=discord.Color.dark_gold(),
     )
@@ -4176,7 +4215,7 @@ async def staffcommands(interaction: discord.Interaction):
 # Main
 # -----------------------------
 if __name__ == "__main__":
-    log_event("Starting Kill bot...")
+    log_event("Starting Alkibot...")
     if not TOKEN:
         raise RuntimeError("DISCORD_TOKEN missing. Put it in your .env file.")
     client.run(TOKEN)
