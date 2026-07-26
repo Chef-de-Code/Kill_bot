@@ -77,11 +77,11 @@ BOT_START_UNIX = now_unix_utc()
 INCIDENT_REPORTS_CHANNEL_NAME = "incident-reports"
 DAILY_PVM_CHANNEL_NAME = "daily-pvm"
 ROOKERY_CHANNEL_NAME = "the-rookery"
-DAILY_PVM_POST_HOUR_UK = 16
-DAILY_PVM_POST_MINUTE_UK = 0
+DAILY_PVM_POST_HOUR_UK = 20
+DAILY_PVM_POST_MINUTE_UK = 30
 DAILY_GOTIME_HOUR_UK = 21
 DAILY_GOTIME_MINUTE_UK = 0
-TEAM_PENGUIN_REMINDER_HOURS_UK = [20]
+TEAM_PENGUIN_REMINDER_HOURS_UK: List[int] = []
 GAME_TIME_OFFSET_HOURS = -1  # RuneScape/Game Time is UTC and stays one hour behind UK during BST.
 AUTO_PVM_TASK_STARTED = False
 
@@ -436,7 +436,7 @@ SKILL_ID_TO_NAME = {
     28: "Necromancy",
 }
 
-# Low-value drop/activity text filters. Add more items here if Alkibot is posting noisy drops.
+# Low-value drop/activity text filters. Add more items here if Saradomin is posting noisy drops.
 LOW_VALUE_DROP_ITEMS = {
     "abyssal whip",
     "dragon med helm",
@@ -554,6 +554,7 @@ FORCED_IGNORED_DROP_PREFIXES = {
     normalise_drop_item_name("dragon helm"),
     normalise_drop_item_name("abyssal whip"),
     normalise_drop_item_name("crystal triskelion fragment"),
+    normalise_drop_item_name("granite maul"),
 }
 
 
@@ -856,8 +857,15 @@ def extract_drop_item(text: str) -> Optional[str]:
 
 def contains_low_value_drop(text: str) -> bool:
     lowered = _normalise_activity_text(text)
-    extracted = extract_drop_item(lowered)
+    haystack = normalise_drop_item_name(lowered)
 
+    # Check the complete activity text first. RuneMetrics sometimes puts the item in
+    # the main line and additional kill details in a secondary field, which can make
+    # best-effort item extraction overly greedy.
+    if any(prefix in haystack for prefix in FORCED_IGNORED_DROP_PREFIXES):
+        return True
+
+    extracted = extract_drop_item(lowered)
     normalised_extracted = normalise_drop_item_name(extracted) if extracted else ""
 
     # Hero items always win over noisy-drop suppression.
@@ -934,10 +942,11 @@ def should_post_runemetrics_activity(activity: Dict) -> bool:
     if any(hero in normalise_drop_item_name(lowered) for hero in HERO_ITEM_NAMES):
         return True
 
-    # RuneMetrics skill XP milestone broadcasts are worth posting. Profile snapshots also
-    # catch 99/110/120 and 50m/100m/150m/200m thresholds.
+    # XP milestones are announced from profile snapshots below. Suppress the matching
+    # RuneMetrics activity-feed entry so the same 50m/100m/etc milestone cannot post twice.
     if "xp in" in lowered or "experience points in" in lowered:
-        return True
+        log_event(f"RuneMetrics XP activity ignored to prevent duplicate milestone: {raw_text}")
+        return False
 
     # Generic drops are allowed unless the extracted item appears in LOW_VALUE_DROP_ITEMS.
     # Examples that will now post: "I found a devourer's guard", "I found a tumeken's light".
@@ -960,7 +969,7 @@ async def get_http_session() -> aiohttp.ClientSession:
     global HTTP_SESSION
     if HTTP_SESSION is None or HTTP_SESSION.closed:
         timeout = aiohttp.ClientTimeout(total=15)
-        HTTP_SESSION = aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": "Alkibot Discord Bot"})
+        HTTP_SESSION = aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": "Saradomin Discord Bot"})
     return HTTP_SESSION
 
 
@@ -1157,7 +1166,7 @@ async def send_rune_metrics_messages(client: discord.Client, messages: List[str]
 
 
 async def run_startup_achievement_catchup(client: discord.Client):
-    """Run once when Alkibot starts so offline RuneMetrics progress is posted after downtime."""
+    """Run once when Saradomin starts so offline RuneMetrics progress is posted after downtime."""
     await client.wait_until_ready()
 
     ensure_permanent_achievement_channels(client)
@@ -1299,16 +1308,19 @@ PROTECTED_RANK_ROLE_NAMES = {"Emperor Penguin", "Ice Marshall", "Moderators"}
 # Earnable ranks, lowest -> highest. Edit thresholds here whenever you want.
 EARNABLE_RANKS = [
     {"name": "Saddlers", "points": 0},
-    {"name": "Penguin", "points": 100},
-    {"name": "Veteran Saddlers", "points": 750},
-    {"name": "Elite Penguins", "points": 2000},
-    {"name": "KGP Operative", "points": 5000},
+    {"name": "Penguin", "points": 500},
+    {"name": "Veteran Saddlers", "points": 1250},
+    {"name": "Elite Penguins", "points": 2250},
+    {"name": "KGP Operative", "points": 3500},
 ]
 
-MESSAGE_POINTS = 2
-MESSAGE_COOLDOWN_SECONDS = 60
-INTERACTION_POINTS = 5
-INTERACTION_COOLDOWN_SECONDS = 20
+# Activity points are deliberately paced so normal daily use takes roughly a month
+# to earn a meaningful promotion, while completed Daily PvM runs provide a useful boost.
+MESSAGE_POINTS = 1
+MESSAGE_COOLDOWN_SECONDS = 300
+INTERACTION_POINTS = 2
+INTERACTION_COOLDOWN_SECONDS = 120
+DAILY_PVM_COMPLETION_POINTS = 20
 
 # user_id -> {"points": int, "last_message": int, "last_interaction": int}
 RANK_DATA: Dict[int, Dict[str, int]] = {}
@@ -1366,7 +1378,7 @@ async def post_rank_promotion(member: discord.Member, rank_name: str):
     embed = discord.Embed(
         title="🐧 Promotion Earned!",
         description=(
-            f"{member.mention} has been promoted by Alkibot!\n\n"
+            f"{member.mention} has been promoted by Saradomin!\n\n"
             f"**New Discord rank:** {rank_name}\n"
             "Keep waddling, keep posting, keep blaming Kyle."
         ),
@@ -1407,11 +1419,11 @@ async def apply_earnable_rank(member: discord.Member) -> Optional[str]:
     changed = False
     try:
         if roles_to_remove:
-            await member.remove_roles(*roles_to_remove, reason="Alkibot earnable rank update")
+            await member.remove_roles(*roles_to_remove, reason="Saradomin earnable rank update")
             changed = True
 
         if earned_role not in member.roles:
-            await member.add_roles(earned_role, reason="Alkibot earnable rank update")
+            await member.add_roles(earned_role, reason="Saradomin earnable rank update")
             changed = True
     except (discord.Forbidden, discord.HTTPException):
         return None
@@ -1600,7 +1612,7 @@ def bot_thumbnail_url(interaction: discord.Interaction) -> Optional[str]:
 
 
 def is_staff(member: discord.Member) -> bool:
-    """Return True for Alkibot staff roles. Keep all staff-role logic in one place."""
+    """Return True for Saradomin staff roles. Keep all staff-role logic in one place."""
     staff_roles = {
         "Moderator",
         "Moderators",
@@ -1615,8 +1627,8 @@ def can_announce(member: discord.Member) -> bool:
     return is_staff(member)
 
 
-def can_manage_killbot(member: discord.Member) -> bool:
-    """Return True for Alkibot admin actions: Josh, Ice Marshall, or Emperor Penguin."""
+def can_manage_saradomin(member: discord.Member) -> bool:
+    """Return True for Saradomin admin actions: Josh, Ice Marshall, or Emperor Penguin."""
     manager_roles = {"Ice Marshall", "Emperor Penguin"}
     return member.id == OWNER_ID or any(role.name in manager_roles for role in member.roles)
 
@@ -1680,7 +1692,7 @@ def build_welcome_embed(interaction: discord.Interaction, state: BossPickState) 
         "Pray, choose all bosses thou wouldst consider (and for which thy party is meet) from the sigils below.\n\n"
         "When thou art ready, smite the **Start** button — and I shall cast the bones of fate."
     )
-    embed = discord.Embed(title="Alkibot’s Grim Grimoire of Group Bosses", description=desc, color=discord.Color.blurple())
+    embed = discord.Embed(title="Saradomin’s Grim Grimoire of Group Bosses", description=desc, color=discord.Color.blurple())
     chosen = state.selected_bosses or ["*none yet*"]
     embed.add_field(name="Chosen Bosses", value="\n".join(f"• {b}" for b in chosen), inline=False)
 
@@ -2317,10 +2329,295 @@ class RoleSignupView(discord.ui.View):
         self.add_item(ReadyNowButton())
 
 
+
+# -----------------------------
+# Daily PvM Challenge (persistent)
+# -----------------------------
+DAILY_PVM_STATE_FILE = Path(__file__).with_name("daily_pvm_state.json")
+DAILY_PVM_STATE: Dict[int, Dict[str, Any]] = {}
+DAILY_PVM_LAST_BOSS: Dict[int, str] = {}
+
+# Only these bosses can be selected for the automatic Daily PvM challenge.
+# The names must exactly match keys in BOSS_DATA.
+DAILY_PVM_BOSS_POOL = [
+    "Amascut",
+    "Croesus",
+    "Angel Of Death",  # Nex: Angel of Death
+    "Solak",
+    "Zamorak",
+    "Rise of the Six",  # Barrows: Rise of the Six (RotS)
+]
+
+
+def daily_pvm_load():
+    global DAILY_PVM_STATE, DAILY_PVM_LAST_BOSS
+    if not DAILY_PVM_STATE_FILE.exists():
+        DAILY_PVM_STATE = {}
+        DAILY_PVM_LAST_BOSS = {}
+        return
+    try:
+        raw = json.loads(DAILY_PVM_STATE_FILE.read_text(encoding="utf-8"))
+        DAILY_PVM_STATE = {int(k): dict(v) for k, v in raw.get("active", {}).items()}
+        DAILY_PVM_LAST_BOSS = {int(k): str(v) for k, v in raw.get("last_boss", {}).items()}
+    except Exception as e:
+        DAILY_PVM_STATE = {}
+        DAILY_PVM_LAST_BOSS = {}
+        log_event(f"Failed to load Daily PvM state: {e}")
+
+
+def daily_pvm_save():
+    payload = {
+        "active": {str(k): v for k, v in DAILY_PVM_STATE.items()},
+        "last_boss": {str(k): v for k, v in DAILY_PVM_LAST_BOSS.items()},
+    }
+    DAILY_PVM_STATE_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def choose_daily_pvm_boss(guild_id: int, exclude: Optional[set[str]] = None) -> str:
+    excluded = set(exclude or set())
+    previous = DAILY_PVM_LAST_BOSS.get(guild_id)
+    if previous:
+        excluded.add(previous)
+    choices = [boss for boss in DAILY_PVM_BOSS_POOL if boss not in excluded]
+    if not choices:
+        choices = [boss for boss in DAILY_PVM_BOSS_POOL if boss != previous] or list(DAILY_PVM_BOSS_POOL)
+    return random.choice(choices)
+
+
+def _daily_state(guild_id: int) -> Optional[Dict[str, Any]]:
+    state = DAILY_PVM_STATE.get(guild_id)
+    return state if isinstance(state, dict) else None
+
+
+def build_daily_pvm_embed(guild: discord.Guild, state: Dict[str, Any]) -> discord.Embed:
+    boss = str(state["boss"])
+    roles = list(state.get("roles", []))
+    assignments = {int(k): int(v) for k, v in state.get("assignments", {}).items()}
+    skip_votes = {int(x) for x in state.get("skip_votes", [])}
+    signed = set(assignments.values())
+    majority = (len(signed) // 2) + 1 if signed else 1
+
+    embed = discord.Embed(
+        title=f"⚔️ Daily PvM Challenge — {boss}",
+        description=(
+            f"Saradomin has selected **{boss}** for tonight.\n\n"
+            "Claim a role below. A boss may be skipped only once today and only when "
+            "a strict majority of signed players vote to skip it.\n\n"
+            f"**Go time:** {format_uk_game_time(DAILY_PVM_POST_HOUR_UK, DAILY_PVM_POST_MINUTE_UK)}\n"
+            f"**Completion reward:** {DAILY_PVM_COMPLETION_POINTS} rank points per signed player"
+        ),
+        color=discord.Color.purple(),
+    )
+    for idx, label in enumerate(_display_role_names_with_numbers(roles)):
+        uid = assignments.get(idx)
+        embed.add_field(name=f"{label}:", value=f"<@{uid}>" if uid else "*empty*", inline=False)
+
+    skip_status = "Already used today" if state.get("skip_used") else f"{len(skip_votes)}/{majority} votes"
+    embed.add_field(name="Skip vote", value=skip_status, inline=False)
+    embed.set_footer(text=f"Signed players: {len(signed)} • Board is removed at midnight UK time")
+    return embed
+
+
+async def _edit_daily_pvm_message(guild: discord.Guild, state: Dict[str, Any]):
+    channel = guild.get_channel(int(state.get("channel_id", 0)))
+    if not isinstance(channel, discord.TextChannel):
+        return
+    try:
+        msg = await channel.fetch_message(int(state.get("message_id", 0)))
+        await msg.edit(embed=build_daily_pvm_embed(guild, state), view=DailyPvmView(guild.id))
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+        pass
+
+
+async def create_daily_pvm_challenge(channel: discord.TextChannel, guild: discord.Guild) -> discord.Message:
+    old = _daily_state(guild.id)
+    if old:
+        await delete_daily_pvm_challenge(guild)
+
+    boss = choose_daily_pvm_boss(guild.id)
+    state: Dict[str, Any] = {
+        "date": datetime.now(LOCAL_TZ).date().isoformat(),
+        "boss": boss,
+        "roles": signup_roles_for_boss(boss),
+        "assignments": {},
+        "skip_votes": [],
+        "skip_used": False,
+        "completed": False,
+        "channel_id": channel.id,
+        "message_id": 0,
+    }
+    msg = await channel.send(embed=build_daily_pvm_embed(guild, state), view=discord.ui.View())
+    state["message_id"] = msg.id
+    DAILY_PVM_STATE[guild.id] = state
+    DAILY_PVM_LAST_BOSS[guild.id] = boss
+    daily_pvm_save()
+    await msg.edit(view=DailyPvmView(guild.id))
+    log_event(f"Daily PvM challenge posted in #{channel.name}: {boss}")
+    return msg
+
+
+async def delete_daily_pvm_challenge(guild: discord.Guild):
+    state = DAILY_PVM_STATE.pop(guild.id, None)
+    if not state:
+        return
+    channel = guild.get_channel(int(state.get("channel_id", 0)))
+    if isinstance(channel, discord.TextChannel):
+        try:
+            msg = await channel.fetch_message(int(state.get("message_id", 0)))
+            await msg.delete()
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            pass
+    daily_pvm_save()
+
+
+async def award_daily_pvm_completion(guild: discord.Guild, state: Dict[str, Any]) -> List[int]:
+    assignments = {int(k): int(v) for k, v in state.get("assignments", {}).items()}
+    awarded: List[int] = []
+    for user_id in sorted(set(assignments.values())):
+        member = guild.get_member(user_id)
+        if not member or member.bot or is_staff(member):
+            continue
+        data = RANK_DATA.setdefault(user_id, {"points": 0, "last_message": 0, "last_interaction": 0})
+        data["points"] = int(data.get("points", 0)) + DAILY_PVM_COMPLETION_POINTS
+        awarded.append(user_id)
+    rank_save()
+    for user_id in awarded:
+        member = guild.get_member(user_id)
+        if member:
+            await apply_earnable_rank(member)
+    return awarded
+
+
+class DailyPvmRoleButton(discord.ui.Button):
+    def __init__(self, guild_id: int, slot_index: int, label: str):
+        super().__init__(style=discord.ButtonStyle.secondary, label=label, custom_id=f"daily_pvm_role:{guild_id}:{slot_index}")
+        self.guild_id = guild_id
+        self.slot_index = slot_index
+
+    async def callback(self, interaction: discord.Interaction):
+        if not interaction.guild or interaction.guild.id != self.guild_id:
+            await interaction.response.send_message("This Daily PvM board is no longer active.", ephemeral=True)
+            return
+        state = _daily_state(self.guild_id)
+        if not state or state.get("completed"):
+            await interaction.response.send_message("This Daily PvM board is no longer active.", ephemeral=True)
+            return
+        assignments = {int(k): int(v) for k, v in state.get("assignments", {}).items()}
+        current = assignments.get(self.slot_index)
+        uid = interaction.user.id
+        if current == uid:
+            assignments.pop(self.slot_index, None)
+        elif current:
+            await interaction.response.send_message("That role is already claimed.", ephemeral=True)
+            return
+        else:
+            unique = set(assignments.values())
+            if uid not in unique and len(unique) >= int(BOSS_DATA[state["boss"]]["max_group"]):
+                await interaction.response.send_message("The party is already full.", ephemeral=True)
+                return
+            assignments[self.slot_index] = uid
+        state["assignments"] = {str(k): v for k, v in assignments.items()}
+        # Remove skip votes from anyone no longer signed.
+        signed = set(assignments.values())
+        state["skip_votes"] = [x for x in state.get("skip_votes", []) if int(x) in signed]
+        DAILY_PVM_STATE[self.guild_id] = state
+        daily_pvm_save()
+        await interaction.response.edit_message(embed=build_daily_pvm_embed(interaction.guild, state), view=DailyPvmView(self.guild_id))
+
+
+class DailyPvmSkipButton(discord.ui.Button):
+    def __init__(self, guild_id: int):
+        super().__init__(style=discord.ButtonStyle.danger, label="Vote to skip", emoji="⏭️", custom_id=f"daily_pvm_skip:{guild_id}")
+        self.guild_id = guild_id
+
+    async def callback(self, interaction: discord.Interaction):
+        if not interaction.guild or interaction.guild.id != self.guild_id:
+            await interaction.response.send_message("This Daily PvM board is no longer active.", ephemeral=True)
+            return
+        state = _daily_state(self.guild_id)
+        if not state or state.get("completed"):
+            await interaction.response.send_message("This Daily PvM board is no longer active.", ephemeral=True)
+            return
+        if state.get("skip_used"):
+            await interaction.response.send_message("Today's skip has already been used.", ephemeral=True)
+            return
+        assignments = {int(k): int(v) for k, v in state.get("assignments", {}).items()}
+        signed = set(assignments.values())
+        if interaction.user.id not in signed:
+            await interaction.response.send_message("Sign up for a role before voting to skip.", ephemeral=True)
+            return
+        votes = {int(x) for x in state.get("skip_votes", [])}
+        if interaction.user.id in votes:
+            votes.remove(interaction.user.id)
+        else:
+            votes.add(interaction.user.id)
+        majority = (len(signed) // 2) + 1
+        if len(votes) >= majority:
+            old_boss = str(state["boss"])
+            new_boss = choose_daily_pvm_boss(self.guild_id, {old_boss})
+            state.update({
+                "boss": new_boss,
+                "roles": signup_roles_for_boss(new_boss),
+                "assignments": {},
+                "skip_votes": [],
+                "skip_used": True,
+            })
+            DAILY_PVM_LAST_BOSS[self.guild_id] = new_boss
+            log_event(f"Daily PvM boss skipped in {interaction.guild.name}: {old_boss} -> {new_boss}")
+        else:
+            state["skip_votes"] = sorted(votes)
+        DAILY_PVM_STATE[self.guild_id] = state
+        daily_pvm_save()
+        await interaction.response.edit_message(embed=build_daily_pvm_embed(interaction.guild, state), view=DailyPvmView(self.guild_id))
+
+
+class DailyPvmCompleteButton(discord.ui.Button):
+    def __init__(self, guild_id: int):
+        super().__init__(style=discord.ButtonStyle.success, label="Ready — boss defeated", emoji="✅", custom_id=f"daily_pvm_complete:{guild_id}")
+        self.guild_id = guild_id
+
+    async def callback(self, interaction: discord.Interaction):
+        if not interaction.guild or interaction.guild.id != self.guild_id:
+            await interaction.response.send_message("This Daily PvM board is no longer active.", ephemeral=True)
+            return
+        if not isinstance(interaction.user, discord.Member) or not can_manage_saradomin(interaction.user):
+            await interaction.response.send_message("Only an Ice Marshall or Emperor Penguin may confirm the kill.", ephemeral=True)
+            return
+        state = _daily_state(self.guild_id)
+        if not state or state.get("completed"):
+            await interaction.response.send_message("This Daily PvM board is no longer active.", ephemeral=True)
+            return
+        assignments = {int(k): int(v) for k, v in state.get("assignments", {}).items()}
+        if not assignments:
+            await interaction.response.send_message("No players are signed up, so no completion points can be awarded.", ephemeral=True)
+            return
+        state["completed"] = True
+        DAILY_PVM_STATE[self.guild_id] = state
+        daily_pvm_save()
+        awarded = await award_daily_pvm_completion(interaction.guild, state)
+        mentions = " ".join(f"<@{uid}>" for uid in awarded) or "No eligible non-staff players"
+        await interaction.response.send_message(
+            f"🏆 **{state['boss']} defeated!** {mentions}\nEach eligible signed player received **{DAILY_PVM_COMPLETION_POINTS} rank points**.",
+            allowed_mentions=discord.AllowedMentions(users=True),
+        )
+        await delete_daily_pvm_challenge(interaction.guild)
+
+
+class DailyPvmView(discord.ui.View):
+    def __init__(self, guild_id: int):
+        super().__init__(timeout=60 * 60 * 4)
+        state = _daily_state(guild_id)
+        if not state:
+            return
+        for idx, label in enumerate(_display_role_names_with_numbers(list(state.get("roles", [])))):
+            self.add_item(DailyPvmRoleButton(guild_id, idx, label))
+        self.add_item(DailyPvmSkipButton(guild_id))
+        self.add_item(DailyPvmCompleteButton(guild_id))
+
 # -----------------------------
 # Bot client
 # -----------------------------
-class AlkibotClient(discord.Client):
+class SaradominClient(discord.Client):
     def __init__(self):
         intents = discord.Intents.default()
         intents.members = True
@@ -2363,7 +2660,7 @@ class AlkibotClient(discord.Client):
         await super().close()
 
 
-client = AlkibotClient()
+client = SaradominClient()
 
 
 async def seconds_until_next_local(hour: int, minute: int = 0) -> float:
@@ -2390,7 +2687,7 @@ async def remind_team_penguin_for_pvm(channel: discord.TextChannel, guild: disco
         title="🐧 Team Penguin PVM Reminder",
         description=(
             f"{mentions}\n\n"
-            "The daily PvM board is live. Please click **Free** or **Not Free** so Alkibot can stop glaring at the iceberg."
+            "The daily PvM board is live. Please click **Free** or **Not Free** so Saradomin can stop glaring at the iceberg."
         ),
         color=discord.Color.blurple(),
     )
@@ -2401,33 +2698,21 @@ async def remind_team_penguin_for_pvm(channel: discord.TextChannel, guild: disco
 
 async def daily_pvm_scheduler():
     await client.wait_until_ready()
-    log_event("Daily PVM scheduler started.")
+    log_event("Daily PvM scheduler started.")
     while not client.is_closed():
-        # Daily PVM poll at 16:00 UK / 15:00 Game Time.
+        # Post the random Daily PvM challenge at 20:30 UK time.
         await asyncio.sleep(await seconds_until_next_local(DAILY_PVM_POST_HOUR_UK, DAILY_PVM_POST_MINUTE_UK))
         for guild in client.guilds:
             channel = find_text_channel(guild, DAILY_PVM_CHANNEL_NAME)
             if channel:
-                await create_pvmtonight_poll(channel, guild)
+                await create_daily_pvm_challenge(channel, guild)
             else:
-                log_event(f"Daily PVM scheduler: #{DAILY_PVM_CHANNEL_NAME} not found in {guild.name}")
+                log_event(f"Daily PvM scheduler: #{DAILY_PVM_CHANNEL_NAME} not found in {guild.name}")
 
-        # One Team Penguin reminder, one hour before Go Time.
-        for reminder_hour in TEAM_PENGUIN_REMINDER_HOURS_UK:
-            await asyncio.sleep(await seconds_until_next_local(reminder_hour, 0))
-            for guild in client.guilds:
-                channel = find_text_channel(guild, DAILY_PVM_CHANNEL_NAME)
-                if channel:
-                    await remind_team_penguin_for_pvm(channel, guild)
-
-        # Go Time remains at 21:00 UK / 20:00 Game Time.
-        await asyncio.sleep(await seconds_until_next_local(DAILY_GOTIME_HOUR_UK, DAILY_GOTIME_MINUTE_UK))
+        # Remove any unfinished board at midnight UK time.
+        await asyncio.sleep(await seconds_until_next_local(0, 0))
         for guild in client.guilds:
-            channel = find_text_channel(guild, DAILY_PVM_CHANNEL_NAME)
-            if channel:
-                await run_gotime_for_channel(channel, guild, client.user.id if client.user else 0)
-            else:
-                log_event(f"Daily GoTime scheduler: #{DAILY_PVM_CHANNEL_NAME} not found in {guild.name}")
+            await delete_daily_pvm_challenge(guild)
 
 
 @client.event
@@ -2441,7 +2726,19 @@ async def on_ready():
     reminders_load()
     rsn_load()
     custom_low_value_load()
+    daily_pvm_load()
     ensure_permanent_achievement_channels(client)
+
+    # Restore an active Daily PvM board after a restart, provided it belongs to today.
+    today_key = datetime.now(LOCAL_TZ).date().isoformat()
+    for guild in client.guilds:
+        state = _daily_state(guild.id)
+        if not state:
+            continue
+        if state.get("date") != today_key:
+            await delete_daily_pvm_challenge(guild)
+            continue
+        await _edit_daily_pvm_message(guild, state)
 
     global INCIDENT_LOG_WORKER_STARTED
     if not INCIDENT_LOG_WORKER_STARTED:
@@ -2523,7 +2820,7 @@ async def updaterole(
     role: str,
     action: app_commands.Choice[str],
 ):
-    if not isinstance(interaction.user, discord.Member) or not can_manage_killbot(interaction.user):
+    if not isinstance(interaction.user, discord.Member) or not can_manage_saradomin(interaction.user):
         await interaction.response.send_message("Nay. Only **Ice Marshalls** or **Emperor Penguins** may wield the Admin Quill.", ephemeral=True)
         return
 
@@ -2707,27 +3004,39 @@ async def run_gotime_for_channel(channel: discord.TextChannel, guild: discord.Gu
     log_event(f"GoTime completed in #{channel.name}: chose {chosen}")
 
 
-@client.tree.command(name="pvmtonight", description="Post a PVM availability poll for tonight.")
+@client.tree.command(name="pvmtonight", description="Staff: post or replace tonight's random Daily PvM challenge.")
 async def pvmtonight(interaction: discord.Interaction):
-    if not isinstance(interaction.channel, discord.TextChannel):
-        await interaction.response.send_message("This command must be used in a normal text channel.", ephemeral=True)
-        return
-    await interaction.response.defer(ephemeral=True)
-    await create_pvmtonight_poll(interaction.channel, interaction)
-    await interaction.followup.send("PVM Tonight poll posted.", ephemeral=True)
-
-
-@client.tree.command(name="gotime", description="Collate tonight's PVM responses, pick an eligible option, and post a signup sheet.")
-async def gotime(interaction: discord.Interaction):
     if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
         await interaction.response.send_message("This command must be used in a normal server text channel.", ephemeral=True)
         return
+    if not isinstance(interaction.user, discord.Member) or not can_manage_saradomin(interaction.user):
+        await interaction.response.send_message("Only an Ice Marshall or Emperor Penguin may manually post the Daily PvM challenge.", ephemeral=True)
+        return
     await interaction.response.defer(ephemeral=True)
-    await run_gotime_for_channel(interaction.channel, interaction.guild, interaction.user.id, interaction)
-    await interaction.followup.send("Go Time processed.", ephemeral=True)
+    await create_daily_pvm_challenge(interaction.channel, interaction.guild)
+    await interaction.followup.send("Daily PvM challenge posted.", ephemeral=True)
 
 
-@client.tree.command(name="remindme", description="Ask Alkibot to remind you in a number of days.")
+@client.tree.command(name="gotime", description="Show the currently active Daily PvM challenge.")
+async def gotime(interaction: discord.Interaction):
+    if not interaction.guild:
+        await interaction.response.send_message("This command must be used in a server.", ephemeral=True)
+        return
+    state = _daily_state(interaction.guild.id)
+    if not state:
+        await interaction.response.send_message("There is no active Daily PvM challenge.", ephemeral=True)
+        return
+    channel = interaction.guild.get_channel(int(state.get("channel_id", 0)))
+    if isinstance(channel, discord.TextChannel):
+        await interaction.response.send_message(
+            f"Tonight's boss is **{state['boss']}**: https://discord.com/channels/{interaction.guild.id}/{channel.id}/{state['message_id']}",
+            ephemeral=True,
+        )
+    else:
+        await interaction.response.send_message(f"Tonight's boss is **{state['boss']}**.", ephemeral=True)
+
+
+@client.tree.command(name="remindme", description="Ask Saradomin to remind you in a number of days.")
 @app_commands.describe(days="Number of days from now to remind you")
 async def remindme(interaction: discord.Interaction, days: int):
     if days < 1 or days > 365:
@@ -2831,7 +3140,7 @@ async def teampenguin(interaction: discord.Interaction, action: Optional[app_com
         await interaction.response.send_message(embed=embed)
         return
 
-    if not isinstance(interaction.user, discord.Member) or not can_manage_killbot(interaction.user):
+    if not isinstance(interaction.user, discord.Member) or not can_manage_saradomin(interaction.user):
         await interaction.response.send_message("Nay. Only **Ice Marshalls** or **Emperor Penguins** may alter Team Penguin.", ephemeral=True)
         return
 
@@ -3019,7 +3328,7 @@ async def rankadmin(
     action: app_commands.Choice[str],
     points: Optional[int] = None,
 ):
-    if not isinstance(interaction.user, discord.Member) or not can_manage_killbot(interaction.user):
+    if not isinstance(interaction.user, discord.Member) or not can_manage_saradomin(interaction.user):
         await interaction.response.send_message("Nay. Only **Ice Marshalls** or **Emperor Penguins** may adjust the sacred penguin ledger.", ephemeral=True)
         return
 
@@ -3069,7 +3378,7 @@ async def poll(interaction: discord.Interaction, question: str, options: str):
         return
 
     embed = discord.Embed(
-        title="📊 Alkibot Poll",
+        title="📊 Saradomin Poll",
         description=f"**{question}**",
         color=discord.Color.blurple(),
     )
@@ -3095,8 +3404,8 @@ async def poll(interaction: discord.Interaction, question: str, options: str):
 
 
 
-@client.tree.command(name="announce", description="Make Alkibot post an announcement. Restricted to staff roles.")
-@app_commands.describe(message="The announcement message for Alkibot to post")
+@client.tree.command(name="announce", description="Make Saradomin post an announcement. Restricted to staff roles.")
+@app_commands.describe(message="The announcement message for Saradomin to post")
 async def announce(interaction: discord.Interaction, message: str):
     if not isinstance(interaction.user, discord.Member):
         await interaction.response.send_message("This command can only be used in a server.", ephemeral=True)
@@ -3110,7 +3419,7 @@ async def announce(interaction: discord.Interaction, message: str):
         return
 
     embed = discord.Embed(
-        title="📯 Alkibot Announcement",
+        title="📯 Saradomin Announcement",
         description=message,
         color=discord.Color.gold(),
     )
@@ -3176,7 +3485,7 @@ async def rsunregister(interaction: discord.Interaction):
 @client.tree.command(name="rsassign", description="Staff: assign a RuneScape name to a Discord member for tracking.")
 @app_commands.describe(user="Discord member to assign the RSN to", rsn="RuneScape display name to track")
 async def rsassign(interaction: discord.Interaction, user: discord.Member, rsn: str):
-    if not isinstance(interaction.user, discord.Member) or not can_manage_killbot(interaction.user):
+    if not isinstance(interaction.user, discord.Member) or not can_manage_saradomin(interaction.user):
         await interaction.response.send_message(
             "Nay. Only **Ice Marshalls** or **Emperor Penguins** may assign RSNs for others.",
             ephemeral=True,
@@ -3217,7 +3526,7 @@ async def rsassign(interaction: discord.Interaction, user: discord.Member, rsn: 
 async def rsregistered(interaction: discord.Interaction):
     embed = discord.Embed(
         title="📜 Registered RuneScape Names",
-        description="Alkibot stores this list in `rsn_tracking.json`, so it survives restarts and device moves as long as that file is copied with the bot.",
+        description="Saradomin stores this list in `rsn_tracking.json`, so it survives restarts and device moves as long as that file is copied with the bot.",
         color=discord.Color.blurple(),
     )
     if not RSN_REGISTRATIONS:
@@ -3294,7 +3603,7 @@ async def rschecknow(interaction: discord.Interaction):
 def build_admin_dashboard_embed(interaction: discord.Interaction) -> discord.Embed:
     uptime_seconds = now_unix_utc() - BOT_START_UNIX
     embed = discord.Embed(
-        title="🛠️ Alkibot Administrator Dashboard",
+        title="🛠️ Saradomin Administrator Dashboard",
         description=(
             "Operational controls for Ice Marshalls and Emperor Penguins.\n\n"
             "Use the buttons below to restart/update, check health, and manage the local drop suppression list."
@@ -3338,7 +3647,7 @@ class IgnoredDropModal(discord.ui.Modal):
         self.add_item(self.item)
 
     async def on_submit(self, interaction: discord.Interaction):
-        if not isinstance(interaction.user, discord.Member) or not can_manage_killbot(interaction.user):
+        if not isinstance(interaction.user, discord.Member) or not can_manage_saradomin(interaction.user):
             await interaction.response.send_message("Nay. Thou lackest dashboard authority.", ephemeral=True)
             return
 
@@ -3372,7 +3681,7 @@ class AdminDashboardView(discord.ui.View):
         super().__init__(timeout=300)
 
     async def _guard(self, interaction: discord.Interaction) -> bool:
-        if not isinstance(interaction.user, discord.Member) or not can_manage_killbot(interaction.user):
+        if not isinstance(interaction.user, discord.Member) or not can_manage_saradomin(interaction.user):
             await interaction.response.send_message("Nay. Only Ice Marshalls and Emperor Penguins may use this dashboard.", ephemeral=True)
             return False
         return True
@@ -3392,7 +3701,7 @@ class AdminDashboardView(discord.ui.View):
             return
         uptime_seconds = now_unix_utc() - BOT_START_UNIX
         await interaction.response.send_message(
-            f"⏱️ Alkibot has been online for **{format_uptime(uptime_seconds)}**.",
+            f"⏱️ Saradomin has been online for **{format_uptime(uptime_seconds)}**.",
             ephemeral=True,
         )
 
@@ -3413,14 +3722,14 @@ class AdminDashboardView(discord.ui.View):
 
     @discord.ui.button(label="Add ignored drop", emoji="➕", style=discord.ButtonStyle.success)
     async def add_ignored_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not isinstance(interaction.user, discord.Member) or not can_manage_killbot(interaction.user):
+        if not isinstance(interaction.user, discord.Member) or not can_manage_saradomin(interaction.user):
             await interaction.response.send_message("Nay. Thou lackest dashboard authority.", ephemeral=True)
             return
         await interaction.response.send_modal(IgnoredDropModal("add"))
 
     @discord.ui.button(label="Remove ignored drop", emoji="➖", style=discord.ButtonStyle.danger)
     async def remove_ignored_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not isinstance(interaction.user, discord.Member) or not can_manage_killbot(interaction.user):
+        if not isinstance(interaction.user, discord.Member) or not can_manage_saradomin(interaction.user):
             await interaction.response.send_message("Nay. Thou lackest dashboard authority.", ephemeral=True)
             return
         await interaction.response.send_modal(IgnoredDropModal("remove"))
@@ -3437,9 +3746,9 @@ class AdminDashboardView(discord.ui.View):
         asyncio.create_task(_restart_bot_after_response())
 
 
-@client.tree.command(name="admindashboard", description="Staff only: open the Alkibot administrator dashboard.")
+@client.tree.command(name="admindashboard", description="Staff only: open the Saradomin administrator dashboard.")
 async def admindashboard(interaction: discord.Interaction):
-    if not isinstance(interaction.user, discord.Member) or not can_manage_killbot(interaction.user):
+    if not isinstance(interaction.user, discord.Member) or not can_manage_saradomin(interaction.user):
         await interaction.response.send_message("Nay. Only Ice Marshalls and Emperor Penguins may open the admin dashboard.", ephemeral=True)
         return
     await interaction.response.send_message(embed=build_admin_dashboard_embed(interaction), view=AdminDashboardView(), ephemeral=True)
@@ -3454,7 +3763,7 @@ async def admindashboard(interaction: discord.Interaction):
     app_commands.Choice(name="list", value="list"),
 ])
 async def ignoredrop(interaction: discord.Interaction, action: app_commands.Choice[str], item: Optional[str] = None):
-    if not isinstance(interaction.user, discord.Member) or not can_manage_killbot(interaction.user):
+    if not isinstance(interaction.user, discord.Member) or not can_manage_saradomin(interaction.user):
         await interaction.response.send_message("Nay. Only Ice Marshalls and Emperor Penguins may manage ignored drops.", ephemeral=True)
         return
 
@@ -3505,14 +3814,14 @@ async def ignoredrop(interaction: discord.Interaction, action: app_commands.Choi
             await interaction.response.send_message(f"**{clean}** is not currently custom-ignored.", ephemeral=True)
 
 
-@client.tree.command(name="ping", description="Check whether Alkibot is online and responding.")
+@client.tree.command(name="ping", description="Check whether Saradomin is online and responding.")
 async def ping(interaction: discord.Interaction):
     started = now_unix_utc()
-    await interaction.response.send_message("🏓 Pinging Alkibot...", ephemeral=True)
+    await interaction.response.send_message("🏓 Pinging Saradomin...", ephemeral=True)
     msg = await interaction.original_response()
     elapsed_ms = max(0, (now_unix_utc() - started) * 1000)
     websocket_ms = round(client.latency * 1000)
-    await msg.edit(content=f"🏓 Pong! Alkibot is online. WebSocket latency: **{websocket_ms}ms**. Response time: **~{elapsed_ms}ms**.")
+    await msg.edit(content=f"🏓 Pong! Saradomin is online. WebSocket latency: **{websocket_ms}ms**. Response time: **~{elapsed_ms}ms**.")
     log_event(f"/ping used by {interaction.user}: websocket={websocket_ms}ms response~{elapsed_ms}ms")
 
 
@@ -3531,13 +3840,13 @@ def format_uptime(seconds: int) -> str:
     return " ".join(parts)
 
 
-@client.tree.command(name="uptime", description="Show how long Alkibot has been online.")
+@client.tree.command(name="uptime", description="Show how long Saradomin has been online.")
 async def uptime(interaction: discord.Interaction):
     uptime_seconds = now_unix_utc() - BOT_START_UNIX
     embed = discord.Embed(
-        title="⏱️ Alkibot Uptime",
+        title="⏱️ Saradomin Uptime",
         description=(
-            f"Alkibot has been online for **{format_uptime(uptime_seconds)}**.\n"
+            f"Saradomin has been online for **{format_uptime(uptime_seconds)}**.\n"
             f"Started: <t:{BOT_START_UNIX}:F> (<t:{BOT_START_UNIX}:R>)"
         ),
         color=discord.Color.green(),
@@ -3553,29 +3862,29 @@ async def uptime(interaction: discord.Interaction):
 async def _restart_bot_after_response(delay_seconds: int = 3):
     """Close the Discord client and exit Python.
 
-    If PC2 is running via run_killbot_auto_update.bat, the batch file will then
-    perform git pull and start Alkibot again.
+    If PC2 is running via run_saradomin_auto_update.bat, the batch file will then
+    perform git pull and start Saradomin again.
     """
     await asyncio.sleep(delay_seconds)
-    log_event("/updatebot restarting Alkibot process now. The launcher should git pull and restart it.")
+    log_event("/updatebot restarting Saradomin process now. The launcher should git pull and restart it.")
     try:
         await client.close()
     finally:
         os._exit(0)
 
 
-@client.tree.command(name="updatebot", description="Staff only: restart Alkibot so the host launcher can pull GitHub updates.")
+@client.tree.command(name="updatebot", description="Staff only: restart Saradomin so the host launcher can pull GitHub updates.")
 async def updatebot(interaction: discord.Interaction):
-    if not isinstance(interaction.user, discord.Member) or not can_manage_killbot(interaction.user):
-        await interaction.response.send_message("Nay. Only an Ice Marshall or Emperor Penguin may update Alkibot.", ephemeral=True)
+    if not isinstance(interaction.user, discord.Member) or not can_manage_saradomin(interaction.user):
+        await interaction.response.send_message("Nay. Only an Ice Marshall or Emperor Penguin may update Saradomin.", ephemeral=True)
         return
 
     embed = discord.Embed(
-        title="🔄 Alkibot Update Requested",
+        title="🔄 Saradomin Update Requested",
         description=(
             f"Update requested by {interaction.user.mention}.\n\n"
-            "Alkibot will restart in a few seconds. If the host is running via "
-            "`run_killbot_auto_update.bat`, it will check GitHub, pull any updates, and come back online."
+            "Saradomin will restart in a few seconds. If the host is running via "
+            "`run_saradomin_auto_update.bat`, it will check GitHub, pull any updates, and come back online."
         ),
         color=discord.Color.gold(),
     )
@@ -3640,7 +3949,7 @@ def build_gains_embed(member: discord.Member | discord.User, rsn: str, period: s
     else:
         embed.add_field(name="Top Skill Gains", value="No XP gains recorded for this period yet.", inline=False)
 
-    embed.set_footer(text="Gains are tracked from Alkibot snapshots. Accuracy improves the longer the bot has been online.")
+    embed.set_footer(text="Gains are tracked from Saradomin snapshots. Accuracy improves the longer the bot has been online.")
     return embed
 
 
@@ -3825,7 +4134,7 @@ async def gains(interaction: discord.Interaction, period: app_commands.Choice[st
     record_rsn_history_snapshot(target.id, current)
     baseline = get_history_baseline(target.id, seconds)
     if not baseline:
-        await interaction.followup.send("No gains history exists yet. Alkibot will start building it from now.", ephemeral=True)
+        await interaction.followup.send("No gains history exists yet. Saradomin will start building it from now.", ephemeral=True)
         return
     embed = build_gains_embed(target, rsn, period.value, baseline.get("snapshot", {}), current, int(baseline.get("ts", now_unix_utc())))
     await interaction.followup.send(embed=embed)
@@ -4076,7 +4385,7 @@ async def fetch_rs_wiki_summary(term: str) -> Optional[Dict[str, str]]:
     }
     url = "https://runescape.wiki/api.php?" + urllib.parse.urlencode(params)
     try:
-        async with session.get(url, headers={"User-Agent": "Alkibot Discord Bot (Discord community lookup)"}) as response:
+        async with session.get(url, headers={"User-Agent": "Saradomin Discord Bot (Discord community lookup)"}) as response:
             if response.status != 200:
                 return None
             data = await response.json(content_type=None)
@@ -4134,12 +4443,12 @@ def _add_help_fields(embed: discord.Embed, fields: List[Tuple[str, str]]):
 
 PUBLIC_COMMAND_FIELDS: List[Tuple[str, str]] = [
     ("🎲 /bosspick", "Pick from multiple bosses → roll → confirm → role board.\n**Type:** `/bosspick`"),
-    ("⚔️ /pvmtonight", "Post a PVM availability poll. Users click Free/Not Free and free users privately select bosses.\n**Type:** `/pvmtonight`"),
-    ("📯 /gotime", "Collate `/pvmtonight` responses, pick an eligible option, then post a role signup sheet.\n**Type:** `/gotime`"),
+    ("⚔️ /pvmtonight", "Post or replace the random Daily PvM challenge (staff only).\n**Type:** `/pvmtonight`"),
+    ("📯 /gotime", "Show the currently active Daily PvM challenge and its link.\n**Type:** `/gotime`"),
     ("⏰ /remindme", "Set a reminder for a number of days.\n**Type:** `/remindme days:<number>`"),
     ("📊 /poll", "Create a generic reaction poll.\n**Type:** `/poll question:<question> options:<option 1>, <option 2>`"),
-    ("🏓 /ping", "Check that Alkibot is online and see latency.\n**Type:** `/ping`"),
-    ("⏱️ /uptime", "Show how long Alkibot has been online.\n**Type:** `/uptime`"),
+    ("🏓 /ping", "Check that Saradomin is online and see latency.\n**Type:** `/ping`"),
+    ("⏱️ /uptime", "Show how long Saradomin has been online.\n**Type:** `/uptime`"),
     ("⚔️ /pk", "Show scoreboard or record a 1v1 PK.\n**Show:** `/pk`\n**Record:** `/pk winner:@Winner loser:@Loser`"),
     ("🐧 /teampenguin", "Show Team Penguin.\n**Type:** `/teampenguin action:show`"),
     ("📜 /blamekyle", "Generate an official KGP-certified report proving Kyle is responsible.\n**Type:** `/blamekyle`"),
@@ -4161,17 +4470,17 @@ PUBLIC_COMMAND_FIELDS: List[Tuple[str, str]] = [
 
 STAFF_COMMAND_FIELDS: List[Tuple[str, str]] = [
     ("✍️ /updaterole", "Assign/remove roles for others on the latest GoTime signup board.\n**Type:** `/updaterole user:@Someone role:\"Green 2\" action:add/remove`"),
-    ("🛠️ /admindashboard", "Open the interactive Alkibot admin dashboard.\n**Type:** `/admindashboard`"),
+    ("🛠️ /admindashboard", "Open the interactive Saradomin admin dashboard.\n**Type:** `/admindashboard`"),
     ("🚫 /ignoredrop", "Add/remove/list drops that should not broadcast.\n**Type:** `/ignoredrop action:add item:\"shield left half\"`"),
-    ("🔄 /updatebot", "Restart Alkibot so the PC2 launcher can pull the latest GitHub version.\n**Type:** `/updatebot`"),
+    ("🔄 /updatebot", "Restart Saradomin so the PC2 launcher can pull the latest GitHub version.\n**Type:** `/updatebot`"),
     ("🐧 /teampenguin", "Add/remove/clear Team Penguin members.\n**Type:** `/teampenguin action:add/remove/clear user:@Someone`"),
     ("🛠️ /rankadmin", "Add, remove, set, or sync activity points.\n**Type:** `/rankadmin user:@Someone action:add/remove/set/sync amount:<number>`"),
     ("🧾 /rsassign", "Assign a RuneScape name to another Discord member for tracking.\n**Type:** `/rsassign user:@Someone rsn:<their RSN>`"),
-    ("📯 /announce", "Make Alkibot post a staff announcement.\n**Type:** `/announce message:<text>`"),
+    ("📯 /announce", "Make Saradomin post a staff announcement.\n**Type:** `/announce message:<text>`"),
 ]
 
 
-@client.tree.command(name="kbcommands", description="Show public Alkibot commands and how to use them.")
+@client.tree.command(name="kbcommands", description="Show public Saradomin commands and how to use them.")
 async def kbcommands(interaction: discord.Interaction):
     pages = [PUBLIC_COMMAND_FIELDS[i:i + 12] for i in range(0, len(PUBLIC_COMMAND_FIELDS), 12)]
     embeds: List[discord.Embed] = []
@@ -4179,7 +4488,7 @@ async def kbcommands(interaction: discord.Interaction):
 
     for page_number, page_fields in enumerate(pages, start=1):
         embed = discord.Embed(
-            title=f"📚 Alkibot Commands ({page_number}/{len(pages)})",
+            title=f"📚 Saradomin Commands ({page_number}/{len(pages)})",
             description="Public command scroll for the penguin masses.",
             color=discord.Color.blurple(),
         )
@@ -4192,14 +4501,14 @@ async def kbcommands(interaction: discord.Interaction):
     await interaction.response.send_message(embeds=embeds, ephemeral=True)
 
 
-@client.tree.command(name="staffcommands", description="Show staff-only Alkibot commands.")
+@client.tree.command(name="staffcommands", description="Show staff-only Saradomin commands.")
 async def staffcommands(interaction: discord.Interaction):
     if not isinstance(interaction.user, discord.Member) or not is_staff(interaction.user):
         await interaction.response.send_message("Nay. This scroll is for Ice Marshalls and Emperor Penguins.", ephemeral=True)
         return
 
     embed = discord.Embed(
-        title="🛠️ Alkibot Staff Commands",
+        title="🛠️ Saradomin Staff Commands",
         description="Restricted command scroll for those entrusted with the sacred flipper of authority.",
         color=discord.Color.dark_gold(),
     )
@@ -4215,7 +4524,7 @@ async def staffcommands(interaction: discord.Interaction):
 # Main
 # -----------------------------
 if __name__ == "__main__":
-    log_event("Starting Alkibot...")
+    log_event("Starting Saradomin...")
     if not TOKEN:
         raise RuntimeError("DISCORD_TOKEN missing. Put it in your .env file.")
     client.run(TOKEN)
