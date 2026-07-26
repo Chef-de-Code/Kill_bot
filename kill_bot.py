@@ -14,7 +14,6 @@
 # - /rank + /rankboard + /rankadmin: activity points and earnable rank progression
 
 import os
-import json
 import random
 import asyncio
 import urllib.parse
@@ -23,6 +22,8 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Any, Tuple
 from datetime import datetime, timedelta
 from pathlib import Path
+
+from storage import atomic_write_json, safe_load_json
 
 import discord
 import aiohttp
@@ -227,7 +228,7 @@ def pk_load():
         PK_SCORES, PK_HISTORY = {}, []
         return
     try:
-        data = json.loads(PK_DATA_FILE.read_text(encoding="utf-8"))
+        data = safe_load_json(PK_DATA_FILE, {})
         PK_SCORES = {int(k): int(v) for k, v in data.get("scores", {}).items()}
         PK_HISTORY = list(data.get("history", []))
     except Exception:
@@ -236,7 +237,7 @@ def pk_load():
 
 def pk_save():
     data = {"scores": {str(k): v for k, v in PK_SCORES.items()}, "history": PK_HISTORY[-200:]}
-    PK_DATA_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    atomic_write_json(PK_DATA_FILE, data)
 
 
 # -----------------------------
@@ -252,14 +253,14 @@ def kgp_load():
         KGP_INVESTIGATION_NUMBER = 0
         return
     try:
-        data = json.loads(KGP_FILE.read_text(encoding="utf-8"))
+        data = safe_load_json(KGP_FILE, {})
         KGP_INVESTIGATION_NUMBER = int(data.get("investigation_number", 0))
     except Exception:
         KGP_INVESTIGATION_NUMBER = 0
 
 
 def kgp_save():
-    KGP_FILE.write_text(json.dumps({"investigation_number": KGP_INVESTIGATION_NUMBER}, indent=2), encoding="utf-8")
+    atomic_write_json(KGP_FILE, {"investigation_number": KGP_INVESTIGATION_NUMBER})
 
 
 # -----------------------------
@@ -275,14 +276,14 @@ def teampenguin_load():
         TEAM_PENGUIN = []
         return
     try:
-        data = json.loads(TEAM_PENGUIN_FILE.read_text(encoding="utf-8"))
+        data = safe_load_json(TEAM_PENGUIN_FILE, {})
         TEAM_PENGUIN = [int(x) for x in data.get("members", [])]
     except Exception:
         TEAM_PENGUIN = []
 
 
 def teampenguin_save():
-    TEAM_PENGUIN_FILE.write_text(json.dumps({"members": TEAM_PENGUIN}, indent=2), encoding="utf-8")
+    atomic_write_json(TEAM_PENGUIN_FILE, {"members": TEAM_PENGUIN})
 
 
 # -----------------------------
@@ -310,7 +311,7 @@ def pvm_load():
         CHANNEL_LATEST_PVM_POLL = {}
         return
     try:
-        raw = json.loads(PVM_POLL_FILE.read_text(encoding="utf-8"))
+        raw = safe_load_json(PVM_POLL_FILE, {})
 
         # Backwards compatibility: old format was {poll_id: {user_id: [bosses]}}.
         if raw and all(isinstance(v, dict) and "votes" not in v for v in raw.values()):
@@ -351,7 +352,7 @@ def pvm_save():
         "confirmed": {str(pid): {str(uid): value for uid, value in users.items()} for pid, users in PVM_CONFIRMED.items()},
         "latest_by_channel": {str(cid): pid for cid, pid in CHANNEL_LATEST_PVM_POLL.items()},
     }
-    PVM_POLL_FILE.write_text(json.dumps(serial, indent=2), encoding="utf-8")
+    atomic_write_json(PVM_POLL_FILE, serial)
 
 
 # -----------------------------
@@ -368,13 +369,13 @@ def reminders_load():
         REMINDERS = {}
         return
     try:
-        REMINDERS = json.loads(REMINDER_FILE.read_text(encoding="utf-8"))
+        REMINDERS = safe_load_json(REMINDER_FILE, {})
     except Exception:
         REMINDERS = {}
 
 
 def reminders_save():
-    REMINDER_FILE.write_text(json.dumps(REMINDERS, indent=2), encoding="utf-8")
+    atomic_write_json(REMINDER_FILE, REMINDERS)
 
 
 
@@ -564,7 +565,7 @@ def custom_low_value_load():
         CUSTOM_LOW_VALUE_DROP_ITEMS = set()
         return
     try:
-        data = json.loads(CUSTOM_LOW_VALUE_DROP_FILE.read_text(encoding="utf-8"))
+        data = safe_load_json(CUSTOM_LOW_VALUE_DROP_FILE, {})
         CUSTOM_LOW_VALUE_DROP_ITEMS = {normalise_drop_item_name(x) for x in data.get("items", []) if str(x).strip()}
         log_event(f"Loaded {len(CUSTOM_LOW_VALUE_DROP_ITEMS)} custom ignored drop item(s).")
     except Exception as e:
@@ -574,7 +575,7 @@ def custom_low_value_load():
 
 def custom_low_value_save():
     data = {"items": sorted(CUSTOM_LOW_VALUE_DROP_ITEMS)}
-    CUSTOM_LOW_VALUE_DROP_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    atomic_write_json(CUSTOM_LOW_VALUE_DROP_FILE, data)
 
 
 def all_low_value_drop_items() -> set[str]:
@@ -658,7 +659,7 @@ def rsn_load():
         log_event("RuneMetrics tracking file not found yet; starting with empty RSN list.")
         return
     try:
-        data = json.loads(RSN_DATA_FILE.read_text(encoding="utf-8"))
+        data = safe_load_json(RSN_DATA_FILE, {})
         RSN_REGISTRATIONS = {int(k): str(v) for k, v in data.get("registrations", {}).items()}
         RSN_DISCORD_NAMES = {int(k): str(v) for k, v in data.get("discord_names", {}).items()}
         RSN_LAST_ACTIVITY_KEYS = {int(k): list(v) for k, v in data.get("last_activity_keys", {}).items()}
@@ -682,7 +683,7 @@ def rsn_save():
         "profile_baselines": {str(k): v for k, v in RSN_PROFILE_BASELINES.items()},
         "achievement_channels": {str(k): v for k, v in RSN_ACHIEVEMENT_CHANNELS.items()},
     }
-    RSN_DATA_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    atomic_write_json(RSN_DATA_FILE, data)
 
 
 def rsn_history_load():
@@ -691,7 +692,7 @@ def rsn_history_load():
         RSN_HISTORY = {}
         return
     try:
-        raw = json.loads(RSN_HISTORY_FILE.read_text(encoding="utf-8"))
+        raw = safe_load_json(RSN_HISTORY_FILE, {})
         RSN_HISTORY = {int(uid): list(entries) for uid, entries in raw.items()}
         log_event(f"Loaded RuneMetrics gains history for {len(RSN_HISTORY)} user(s).")
     except Exception as e:
@@ -701,7 +702,7 @@ def rsn_history_load():
 
 def rsn_history_save():
     serial = {str(uid): entries for uid, entries in RSN_HISTORY.items()}
-    RSN_HISTORY_FILE.write_text(json.dumps(serial, indent=2), encoding="utf-8")
+    atomic_write_json(RSN_HISTORY_FILE, serial)
 
 
 def record_rsn_history_snapshot(user_id: int, snapshot: Dict[str, Any]):
@@ -1332,7 +1333,7 @@ def rank_load():
         RANK_DATA = {}
         return
     try:
-        raw = json.loads(RANK_DATA_FILE.read_text(encoding="utf-8"))
+        raw = safe_load_json(RANK_DATA_FILE, {})
         RANK_DATA = {
             int(uid): {
                 "points": int(data.get("points", 0)),
@@ -1347,7 +1348,7 @@ def rank_load():
 
 def rank_save():
     serial = {str(uid): data for uid, data in RANK_DATA.items()}
-    RANK_DATA_FILE.write_text(json.dumps(serial, indent=2), encoding="utf-8")
+    atomic_write_json(RANK_DATA_FILE, serial)
 
 
 def get_rank_points(user_id: int) -> int:
@@ -1542,7 +1543,7 @@ def host_load():
         HOST_SESSIONS = {}
         return
     try:
-        raw = json.loads(HOST_DATA_FILE.read_text(encoding="utf-8"))
+        raw = safe_load_json(HOST_DATA_FILE, {})
         out: Dict[int, HostSessionState] = {}
         for k, v in raw.items():
             out[int(k)] = HostSessionState(
@@ -1578,7 +1579,7 @@ def host_save():
         }
         for k, v in HOST_SESSIONS.items()
     }
-    HOST_DATA_FILE.write_text(json.dumps(serial, indent=2), encoding="utf-8")
+    atomic_write_json(HOST_DATA_FILE, serial)
 
 
 # -----------------------------
@@ -2356,7 +2357,7 @@ def daily_pvm_load():
         DAILY_PVM_LAST_BOSS = {}
         return
     try:
-        raw = json.loads(DAILY_PVM_STATE_FILE.read_text(encoding="utf-8"))
+        raw = safe_load_json(DAILY_PVM_STATE_FILE, {})
         DAILY_PVM_STATE = {int(k): dict(v) for k, v in raw.get("active", {}).items()}
         DAILY_PVM_LAST_BOSS = {int(k): str(v) for k, v in raw.get("last_boss", {}).items()}
     except Exception as e:
@@ -2370,7 +2371,7 @@ def daily_pvm_save():
         "active": {str(k): v for k, v in DAILY_PVM_STATE.items()},
         "last_boss": {str(k): v for k, v in DAILY_PVM_LAST_BOSS.items()},
     }
-    DAILY_PVM_STATE_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    atomic_write_json(DAILY_PVM_STATE_FILE, payload)
 
 
 def choose_daily_pvm_boss(guild_id: int, exclude: Optional[set[str]] = None) -> str:
